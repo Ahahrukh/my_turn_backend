@@ -7,4 +7,4 @@ import * as controller from './ai.controller.js';
 export const aiRoutes = Router();
 aiRoutes.use(authenticate, profileRequired, rateLimit({ windowMs: 60000, limit: 10, standardHeaders: 'draft-8', legacyHeaders: false }));
 aiRoutes.post('/questionnaires', validate(z.object({ providerId: id, specialty: text(80), useAI: z.boolean().default(false) }).strict()), controller.questionnaire);
-aiRoutes.post('/search', validate(z.object({ query: text(300), type: text(80).default('doctor'), useAI: z.boolean().default(false) }).strict()), controller.search);
+aiRoutes.post('/search', validate(z.object({ query: text(300), type: text(80).optional(), useAI: z.boolean().default(false) }).strict()), controller.search);

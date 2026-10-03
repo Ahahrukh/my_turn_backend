@@ -243,3 +243,58 @@ test('calendar months clamp correctly and amounts stay integer paise', () => {
   assert.equal(services.addMonths(new Date('2025-01-31T12:00:00Z'), 1).toISOString(), '2025-02-28T12:00:00.000Z');
   assert.equal(services.discountedAmount(4900, { discountType: 'percent', value: 33 }), 3283);
 });
+test('catalog lists provider types in brand order with labels and question-free specialties', async () => {
+  const res = await request(app).get(`${api}/providers/catalog`).set(auth(bob));
+  assert.equal(res.status, 200);
+  assert.deepEqual(res.body.data.types.map(t => [t.key, t.label, t.sortOrder]), [['doctor', 'Clinic', 1], ['barber', 'Barber', 2], ['salon', 'Salon', 3], ['mobile_service', 'Mobile Service', 4], ['lab', 'Lab', 5]]);
+  for (const type of res.body.data.types) assert.deepEqual(Object.keys(type).sort(), ['_id', 'key', 'label', 'sortOrder']);
+  const byType = Object.groupBy(res.body.data.specialties, s => s.providerType);
+  assert.deepEqual(byType.barber.map(s => s.key).sort(), ['beard_grooming', 'hair_colour', 'haircut']);
+  assert.deepEqual(byType.salon.map(s => s.key).sort(), ['hair_styling', 'nail_care', 'skin_care']);
+  assert.deepEqual(byType.mobile_service.map(s => s.key).sort(), ['appliance_repair', 'laptop_repair', 'phone_repair']);
+  assert.deepEqual(byType.lab.map(s => s.key).sort(), ['blood_test', 'health_checkup', 'imaging']);
+  for (const s of res.body.data.specialties) assert.equal(s.questions, undefined);
+  for (const s of await models.Specialty.find({}).lean()) assert.equal(s.questions.length, 5, s.key);
+});
+test('apply rejects unknown provider types', async () => {
+  const user = await register('unknown-type@example.com');
+  const res = await request(app).post(`${api}/providers/apply`).set(auth(user)).send({ type: 'astrologer', name: 'Stars', address: profile.address, location: { type: 'Point', coordinates: [77.2, 28.6] }, clinicPhotoUrls: ['https://example.com/a.jpg'], certificateUrls: ['https://example.com/b.pdf'], registrationNumber: 'X1', specialties: ['haircut'], experienceYears: 1, consultationFeePaise: 100 });
+  assert.equal(res.status, 422); assert.equal(res.body.error.code, 'INVALID_TYPE');
+});
+test('search without type mixes active types; nextSlotAt and typeLabel are on every public provider', async () => {
+  const owner = await register('barber@example.com');
+  const applied = await request(app).post(`${api}/providers/apply`).set(auth(owner)).send({ type: 'barber', name: 'Sharp Cuts', address: profile.address, location: { type: 'Point', coordinates: [77.25, 28.61] }, clinicPhotoUrls: ['https://example.com/shop.jpg'], certificateUrls: ['https://example.com/licence.pdf'], registrationNumber: 'SHOP1', specialties: ['haircut'], experienceYears: 4, consultationFeePaise: 25000 });
+  assert.equal(applied.status, 201, JSON.stringify(applied.body)); const barber = applied.body.data;
+  assert.equal((await request(app).patch(`${api}/admin/providers/${barber._id}/review`).set(auth(admin)).send({ status: 'approved', reason: 'Shop verified' })).status, 200);
+  const get = path => request(app).get(`${api}${path}`).set(auth(bob));
+  const expectedNext = async providerId => (await models.Slot.findOne({ provider: providerId, status: 'available', startAt: { $gt: new Date() } }).sort({ startAt: 1 }).lean())?.startAt.toISOString() ?? null;
+  const all = await get('/providers?longitude=77.21&latitude=28.61&radiusKm=50');
+  assert.equal(all.status, 200); assert.equal(all.body.data.total, 3);
+  assert.deepEqual(all.body.data.items.map(i => i._id), [provider._id, barber._id, provider2._id]);
+  assert.deepEqual(all.body.data.items.map(i => i.typeLabel), ['Clinic', 'Barber', 'Clinic']);
+  for (const item of all.body.data.items) { assert.ok('nextSlotAt' in item); assert.equal(item.nextSlotAt, await expectedNext(item._id)); }
+  assert.ok(all.body.data.items[0].nextSlotAt); assert.equal(all.body.data.items[1].nextSlotAt, null);
+  const onlyBarbers = await get('/providers?longitude=77.21&latitude=28.61&radiusKm=50&type=barber');
+  assert.deepEqual(onlyBarbers.body.data.items.map(i => i._id), [barber._id]);
+  const onlyDoctors = await get('/providers?longitude=77.21&latitude=28.61&radiusKm=50&type=doctor');
+  assert.deepEqual(onlyDoctors.body.data.items.map(i => i._id), [provider._id, provider2._id]);
+  await models.ProviderType.updateOne({ key: 'barber' }, { $set: { active: false } });
+  try { assert.equal((await get('/providers?longitude=77.21&latitude=28.61&radiusKm=50')).body.data.total, 2); }
+  finally { await models.ProviderType.updateOne({ key: 'barber' }, { $set: { active: true } }); }
+  // Non-doctor booking: template questions come from the barber specialty and five answers are required.
+  const chosen = await slot(owner, barber._id, 30);
+  const detail = await get(`/providers/${barber._id}`);
+  assert.equal(detail.status, 200); assert.equal(detail.body.data.typeLabel, 'Barber'); assert.equal(detail.body.data.nextSlotAt, chosen.startAt);
+  const intake = await request(app).post(`${api}/ai/questionnaires`).set(auth(bob)).send({ providerId: barber._id, specialty: 'haircut', useAI: true });
+  assert.equal(intake.status, 201, JSON.stringify(intake.body)); assert.equal(intake.body.data.questions.length, 5); assert.equal(intake.body.data.source, 'template');
+  const input = { slotId: chosen._id, questionnaireId: intake.body.data._id, problem: 'Short back and sides', answers: ['One', 'Two', 'Three', 'Four', 'Five'], idempotencyKey: randomUUID() };
+  assert.equal((await request(app).post(`${api}/appointments`).set(auth(bob)).send({ ...input, answers: input.answers.slice(0, 4) })).status, 422);
+  const booked = await request(app).post(`${api}/appointments`).set(auth(bob)).send(input);
+  assert.equal(booked.status, 201, JSON.stringify(booked.body)); assert.equal(booked.body.data.specialty, 'haircut');
+  const appointment = await get(`/appointments/${booked.body.data._id}`);
+  assert.equal(appointment.body.data.providerDetails.typeLabel, 'Barber'); assert.equal(appointment.body.data.providerDetails.nextSlotAt, null);
+  const list = await get('/appointments?status=booked');
+  for (const item of list.body.data.items) { assert.ok('nextSlotAt' in item.providerDetails); assert.equal(typeof item.providerDetails.typeLabel, 'string'); }
+  const aiSearch = await request(app).post(`${api}/ai/search`).set(auth(bob)).send({ query: 'Haircut' });
+  assert.equal(aiSearch.status, 200); assert.equal(aiSearch.body.data.specialty, 'haircut');
+});

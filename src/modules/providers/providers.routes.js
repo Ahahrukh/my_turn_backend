@@ -5,7 +5,7 @@ import { id, validate, params, text, url, address, location, pagination, dateTim
 import { cancelSlotHandlers } from '../appointments/appointments.routes.js';
 import * as controller from './providers.controller.js';
 // limit ≤100 (pagination) and radiusKm ≤200 bound the map view's pin request as well as list pages.
-export const searchSchema = pagination.extend({ ...coordinates.shape, radiusKm: z.coerce.number().positive().max(200).default(25), specialty: text(80).optional(), type: text(80).default('doctor'), name: text(100).optional() });
+export const searchSchema = pagination.extend({ ...coordinates.shape, radiusKm: z.coerce.number().positive().max(200).default(25), specialty: text(80).optional(), type: text(80).optional(), name: text(100).optional() });
 export const providerRoutes = Router();
 providerRoutes.use(authenticate);
 providerRoutes.get('/catalog', controller.catalog);

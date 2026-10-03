@@ -20,7 +20,7 @@ export const User = make('User', {
 export const Permission = make('Permission', { key: { type: String, unique: true, required: true }, description: String });
 export const Role = make('Role', { key: { type: String, unique: true, required: true }, permissions: [String], system: { type: Boolean, default: false }, adminVersion: { type: Number, default: 0 } });
 export const RefreshSession = make('RefreshSession', { user: ref('User', { required: true }), tokenHash: { type: String, unique: true }, expiresAt: Date }, [[{ expiresAt: 1 }, { expireAfterSeconds: 0 }]]);
-export const ProviderType = make('ProviderType', { key: { type: String, unique: true }, label: String, active: { type: Boolean, default: true } });
+export const ProviderType = make('ProviderType', { key: { type: String, unique: true }, label: String, active: { type: Boolean, default: true }, sortOrder: { type: Number, default: 100 } });
 export const Specialty = make('Specialty', { key: { type: String, unique: true }, label: String, providerType: String, questions: [String], active: { type: Boolean, default: true } });
 export const Provider = make('Provider', {
   owner: ref('User', { required: true, unique: true }), type: { type: String, required: true }, name: String,

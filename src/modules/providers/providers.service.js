@@ -8,12 +8,22 @@ export const publicFields = '_id owner type name address location clinicPhotoUrl
 const publicProjection = Object.fromEntries(publicFields.split(' ').map(key => [key, 1]));
 const geoNear = ({ longitude, latitude }, query, maxDistance) => ({ $geoNear: { near: { type: 'Point', coordinates: [longitude, latitude] }, distanceField: 'distanceMeters', spherical: true, query, ...(maxDistance ? { maxDistance } : {}) } });
 const hasPoint = near => near?.longitude !== undefined && near?.latitude !== undefined;
+// Final stages of every public provider pipeline: public fields only, plus derived
+//   nextSlotAt: earliest future `available` slot (one indexed lookup per provider, limit 1) or null;
+//   typeLabel:  the ProviderType label (falls back to the type key if the type document is missing).
+// `distanceMeters` is kept when an earlier $geoNear produced it.
+const publicStages = () => [
+  { $lookup: { from: Slot.collection.name, localField: '_id', foreignField: 'provider', as: 'nextSlot', pipeline: [{ $match: { status: 'available', startAt: { $gt: new Date() } } }, { $sort: { startAt: 1 } }, { $limit: 1 }, { $project: { _id: 0, startAt: 1 } }] } },
+  { $lookup: { from: ProviderType.collection.name, localField: 'type', foreignField: 'key', as: 'providerType', pipeline: [{ $limit: 1 }, { $project: { _id: 0, label: 1 } }] } },
+  { $project: { ...publicProjection, distanceMeters: 1, nextSlotAt: { $ifNull: [{ $first: '$nextSlot.startAt' }, null] }, typeLabel: { $ifNull: [{ $first: '$providerType.label' }, '$type'] } } },
+];
+export const activeTypeKeys = async () => (await ProviderType.find({ active: true }).select('key').lean()).map(type => type.key);
 // Public providers matching an exact filter; with `near` ({longitude, latitude}) each one also gets `distanceMeters`.
 // Aggregation does not cast, so `_id` values are converted to ObjectIds here.
 async function findPublic(filter, near) {
-  if (!hasPoint(near)) return Provider.find(filter).select(publicFields).lean();
   const ids = [].concat(filter._id?.$in ?? filter._id).map(value => new mongoose.Types.ObjectId(String(value)));
-  return Provider.aggregate([geoNear(near, { ...filter, _id: { $in: ids } }), { $project: { ...publicProjection, distanceMeters: 1 } }]);
+  const query = { ...filter, _id: { $in: ids } };
+  return Provider.aggregate([hasPoint(near) ? geoNear(near, query) : { $match: query }, ...publicStages()]);
 }
 // Adds `providerDetails` (public provider fields, or null if the provider no longer exists) to appointment-like records.
 // Provider status is not filtered: a patient keeps seeing where their booked clinic is even if it is later suspended.
@@ -43,11 +53,12 @@ export async function apply(user, input) {
 }
 export async function search(query) {
   const { longitude, latitude, radiusKm, page, limit, specialty, type, name } = query;
-  const filter = { status: 'approved', ...(specialty ? { specialties: specialty } : {}), ...(type ? { type } : {}), ...(name ? { name: { $regex: name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } } : {}) };
+  // No `type` means every active provider type (the mixed "Nearby You" list).
+  const filter = { status: 'approved', type: type ?? { $in: await activeTypeKeys() }, ...(specialty ? { specialties: specialty } : {}), ...(name ? { name: { $regex: name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } } : {}) };
   const result = await Provider.aggregate([
     geoNear({ longitude, latitude }, filter, radiusKm * 1000),
     { $sort: { distanceMeters: 1, _id: 1 } },
-    { $facet: { items: [{ $skip: (page - 1) * limit }, { $limit: limit }, { $project: { ...publicProjection, distanceMeters: 1 } }], count: [{ $count: 'total' }] } },
+    { $facet: { items: [{ $skip: (page - 1) * limit }, { $limit: limit }, ...publicStages()], count: [{ $count: 'total' }] } },
   ]);
   return { items: result[0].items, total: result[0].count[0]?.total || 0, page, limit };
 }

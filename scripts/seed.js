@@ -8,8 +8,10 @@ export async function seed({ email, password } = {}) {
   const permissions = ['users.read', 'roles.manage', 'providers.review', 'offers.manage', 'catalog.manage', 'reports.read'];
   for (const key of permissions) await Permission.updateOne({ key }, { $setOnInsert: { key, description: key } }, { upsert: true });
   for (const key of ['admin', 'user', 'doctor', 'provider']) await Role.updateOne({ key }, { $setOnInsert: { key, system: true, permissions: key === 'admin' ? permissions : [] } }, { upsert: true });
-  await ProviderType.updateOne({ key: 'doctor' }, { $setOnInsert: { key: 'doctor', label: 'Doctor', active: true } }, { upsert: true });
-  const specialties = [
+  // Labels and order are brand decisions, so re-running the seed corrects them; `active` stays admin-controlled.
+  const providerTypes = [['doctor', 'Clinic'], ['barber', 'Barber'], ['salon', 'Salon'], ['mobile_service', 'Mobile Service'], ['lab', 'Lab']];
+  for (const [index, [key, label]] of providerTypes.entries()) await ProviderType.updateOne({ key }, { $set: { label, sortOrder: index + 1 }, $setOnInsert: { key, active: true } }, { upsert: true });
+  const doctorSpecialties = [
     ['cardiology', 'Cardiology', ['What symptoms would you like to discuss with the cardiologist?', 'When did these symptoms begin, and how often do they occur?', 'Do the symptoms change during activity or rest?', 'Have you previously been diagnosed with any heart or blood pressure condition?', 'What medicines, allergies, or relevant family history should the doctor know about?']],
     ['dermatology', 'Dermatology', ['What skin, hair, or nail concern would you like to discuss?', 'When did it begin and how has it changed?', 'Which areas are affected, and is there itching or discomfort?', 'Have you recently used any new skincare products or medicines?', 'What treatments, allergies, or previous skin conditions should the doctor know about?']],
     ['general_medicine', 'General medicine', ['What symptoms or concern brings you to this appointment?', 'When did it begin and how has it changed?', 'How does it affect your normal daily activities?', 'Have you experienced this before or received treatment for it?', 'What current medicines, allergies, or existing conditions should the doctor know about?']],
@@ -24,7 +26,33 @@ export async function seed({ email, password } = {}) {
     ['endocrinology', 'Endocrinology', ['What concern would you like to discuss (for example diabetes, thyroid, or weight)?', 'When did it begin and how has it changed?', 'Have you noticed unusual thirst, tiredness, weight change, or temperature sensitivity?', 'Do you have recent blood tests or a previous diagnosis?', 'What medicines, allergies, or family history should the doctor know about?']],
     ['gastroenterology', 'Gastroenterology', ['What stomach or digestion symptoms would you like to discuss?', 'When did they begin and how often do they occur?', 'Do you have pain, acidity, bloating, vomiting, or changes in your stools?', 'Have you had this before, or any scans, tests, or treatment?', 'What medicines, allergies, or existing conditions should the doctor know about?']],
   ];
-  for (const [key, label, items] of specialties) await Specialty.updateOne({ key }, { $setOnInsert: { key, label, providerType: 'doctor', questions: items, active: true } }, { upsert: true });
+  const serviceSpecialties = {
+    barber: [
+      ['haircut', 'Haircut', ['What kind of haircut would you like?', 'How long is your hair now, and how much would you like taken off?', 'Do you have a reference photo or a preferred style in mind?', 'Is your scalp sensitive, or do you have any skin condition the barber should know about?', 'Would you like a wash or any styling products used after the cut?']],
+      ['beard_grooming', 'Beard grooming', ['Would you like a beard trim, shape-up or a full shave?', 'How long is your beard now, and what length would you like?', 'Do you have a preferred beard shape or neckline?', 'Is your skin sensitive or prone to razor bumps or irritation?', 'Are you allergic to any oils, balms or aftershave products?']],
+      ['hair_colour', 'Hair colour', ['What colour or effect would you like (for example full colour, highlights or covering grey)?', 'Has your hair been coloured, bleached or chemically treated before? When?', 'Do you have a reference photo of the shade you want?', 'Have you ever had an allergic reaction to hair dye? (A patch test may be needed.)', 'Is your scalp sensitive, or do you have any skin condition the stylist should know about?']],
+    ],
+    salon: [
+      ['hair_styling', 'Hair styling', ['What styling service would you like (for example a cut, blow-dry, styling or treatment)?', 'What is your hair type and its current length?', 'Is this for a special occasion, and do you have a reference look?', 'Has your hair had any recent colour, smoothening or chemical treatment?', 'Are you allergic or sensitive to any hair products?']],
+      ['skin_care', 'Skin care', ['Which skin service would you like (for example a facial, clean-up or treatment)?', 'How would you describe your skin type (dry, oily, combination or sensitive)?', 'Do you have any skin concerns you would like the therapist to focus on?', 'Are you using any skincare products or medicines on your skin right now?', 'Are you allergic or sensitive to any products or ingredients?']],
+      ['nail_care', 'Nail care', ['Which nail service would you like (for example a manicure, pedicure, gel or extensions)?', 'Do you have a colour, design or reference photo in mind?', 'Do you currently have gel, acrylic or polish that needs removing?', 'Do you have any nail or skin condition around your nails the technician should know about?', 'Are you allergic or sensitive to any nail products?']],
+    ],
+    mobile_service: [
+      ['phone_repair', 'Phone repair', ['Which phone brand and model needs repair?', 'What is the problem (for example a cracked screen, battery, charging or a software issue)?', 'When did the problem start, and did anything happen before it (a drop, water or an update)?', 'Has the phone been opened or repaired before?', 'Is your data backed up, and is the phone still under warranty?']],
+      ['laptop_repair', 'Laptop repair', ['Which laptop brand and model needs repair?', 'What is the problem (for example it will not start, a screen, keyboard, battery or a software issue)?', 'When did the problem start, and did anything happen before it (a drop, liquid or an update)?', 'Has the laptop been opened or repaired before?', 'Is your data backed up, and is the laptop still under warranty?']],
+      ['appliance_repair', 'Appliance repair', ['Which appliance needs repair, and what are its brand and model?', 'What is the problem you have noticed?', 'When did it start, and does it happen all the time or only sometimes?', 'Has the appliance been repaired before, and is it still under warranty?', 'Can it be brought in, or does the technician need to visit your address?']],
+    ],
+    lab: [
+      ['blood_test', 'Blood test', ['Which blood test or package do you need?', 'Do you have a doctor’s prescription or referral for this test?', 'Have you been asked to fast before the test, and when did you last eat?', 'Are you taking any medicines, including blood thinners?', 'Have you ever felt faint or unwell during a blood draw?']],
+      ['imaging', 'Imaging', ['Which scan do you need (for example an X-ray, ultrasound, CT or MRI)?', 'Do you have a doctor’s prescription or referral for this scan?', 'Are you pregnant, or is there any chance you could be?', 'Do you have any metal implants, a pacemaker or other medical devices?', 'Do you have any allergies, including to contrast dye?']],
+      ['health_checkup', 'Health check-up', ['Which health check-up package are you interested in?', 'Is this a routine check-up, or did a doctor recommend it?', 'Have you been asked to fast, and when did you last eat?', 'Do you have any existing conditions or take regular medicines?', 'Are there any specific health concerns you would like covered?']],
+    ],
+  };
+  const specialties = [...doctorSpecialties.map(([key, label, items]) => [key, label, 'doctor', items]), ...Object.entries(serviceSpecialties).flatMap(([type, list]) => list.map(([key, label, items]) => [key, label, type, items]))];
+  for (const [key, label, providerType, items] of specialties) {
+    if (items.length !== 5) throw new Error(`Specialty ${key} needs exactly 5 intake questions`);
+    await Specialty.updateOne({ key }, { $setOnInsert: { key, label, providerType, questions: items, active: true } }, { upsert: true });
+  }
   for (const [key, name, amountPaise, durationMonths] of [['monthly', 'Monthly membership', 4900, 1], ['quarterly', 'Quarterly membership', 13900, 3], ['annual', 'Annual membership', 49900, 12]]) {
     await Plan.updateOne({ key }, { $setOnInsert: { key, name, amountPaise, durationMonths, currency: 'INR', active: true } }, { upsert: true });
   }

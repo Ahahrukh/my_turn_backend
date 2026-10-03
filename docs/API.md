@@ -62,9 +62,44 @@ Returns the subscription after verifying the signature, fetching the payment, an
 
 **GET `/billing/orders`**, **GET `/billing/subscriptions`**: paginated own records. Subscription `status=active` alone does not mean coverage is current: check `startAt <= now < endAt`, or use the booking eligibility endpoint. Future renewals are stored as consecutive periods.
 
-## 3. Doctor onboarding and discovery
+## 3. Provider onboarding and discovery
 
-**GET `/providers/catalog`**: active provider types and specialties.
+Provider types (seeded by `npm run seed`; `key` is stable, `label` is what users see):
+
+| key | label | sortOrder |
+|---|---|---|
+| `doctor` | Clinic | 1 |
+| `barber` | Barber | 2 |
+| `salon` | Salon | 3 |
+| `mobile_service` | Mobile Service | 4 |
+| `lab` | Lab | 5 |
+
+Seeded specialties for the non-doctor types (each has exactly five intake questions): barber `haircut`, `beard_grooming`, `hair_colour`; salon `hair_styling`, `skin_care`, `nail_care`; mobile_service `phone_repair`, `laptop_repair`, `appliance_repair`; lab `blood_test`, `imaging`, `health_checkup`. Doctor specialties are unchanged.
+
+**GET `/providers/catalog`**: active provider types, ordered by `sortOrder` (then `label`), and active specialties, ordered by `providerType` then `label`. Template questions are never returned. Exact shape:
+
+```json
+{
+  "success": true,
+  "data": {
+    "types": [
+      {"_id":"6a…","key":"doctor","label":"Clinic","sortOrder":1},
+      {"_id":"6a…","key":"barber","label":"Barber","sortOrder":2},
+      {"_id":"6a…","key":"salon","label":"Salon","sortOrder":3},
+      {"_id":"6a…","key":"mobile_service","label":"Mobile Service","sortOrder":4},
+      {"_id":"6a…","key":"lab","label":"Lab","sortOrder":5}
+    ],
+    "specialties": [
+      {"_id":"6a…","key":"beard_grooming","label":"Beard grooming","providerType":"barber"},
+      {"_id":"6a…","key":"hair_colour","label":"Hair colour","providerType":"barber"},
+      {"_id":"6a…","key":"haircut","label":"Haircut","providerType":"barber"},
+      {"_id":"6a…","key":"cardiology","label":"Cardiology","providerType":"doctor"}
+    ]
+  }
+}
+```
+
+Types contain only `_id, key, label, sortOrder`; specialties only `_id, key, label, providerType` (the `active`, `createdAt`, `updatedAt` and `__v` fields are no longer returned). Group specialties by `providerType` on the client. Use the type `key` for API filters and the `label` for display.
 
 **POST `/providers/apply` — 201**
 
@@ -81,13 +116,66 @@ Returns the subscription after verifying the signature, fetching the payment, an
 }
 ```
 
-Creates one pending provider per account. Specialty keys must exist for the provider type. Certificates and registration numbers are visible to the owner and authorized reviewers, not directory users. Review details are stored on the provider document itself.
+`type` defaults to `doctor` and must be the `key` of an **active** provider type, otherwise `422 INVALID_TYPE`. Creates one pending provider per account. Specialty keys must be active specialties of that provider type (`422 INVALID_SPECIALTY`). Certificates and registration numbers are visible to the owner and authorized reviewers, not directory users. Review details are stored on the provider document itself.
 
 **GET `/providers/mine`**: `{owned,staffMemberships}`. Use this for approval status and clinic selection.
 
-**GET `/providers?longitude=77.21&latitude=28.61&specialty=cardiology&radiusKm=25&page=1&limit=20`**: approved results nearest first with `distanceMeters`. Optional `name` substring and `type` (defaults to `doctor`). Maximum radius 200 km and `limit` 100 (map views request up to 100 pins this way). Both coordinates are required. Each item is the public provider shape: `_id, owner, type, name, address{line1,city,state,postalCode,country}, location{type:'Point',coordinates:[longitude,latitude]}, clinicPhotoUrls, specialties, bio, experienceYears, consultationFeePaise, timezone, distanceMeters`.
+**GET `/providers?longitude=77.21&latitude=28.61&radiusKm=25&page=1&limit=20`**: approved results nearest first (ties by `_id`) with `distanceMeters`. Both coordinates are required; completed profile required.
 
-**GET `/providers/:providerId`**: public-facing fields of an approved provider, authentication required. Optional `longitude` and `latitude` (send both or neither) add `distanceMeters` from that point.
+- `type` is **optional**. Omitted: every **active** provider type (a mixed "Nearby You" list). Given: only that type (for example `type=barber`). *Before this change an omitted `type` meant `doctor`; send `type=doctor` to keep a doctors-only list.*
+- `specialty` (a specialty key) and `name` (case-insensitive substring) are optional filters, unchanged.
+- `radiusKm` defaults to 25 (maximum 200); `limit` maximum 100 (map views request up to 100 pins this way).
+
+Each item is the **public provider shape**, used everywhere a provider is shown to patients (search items, provider detail and appointment `providerDetails`):
+
+| field | type | notes |
+|---|---|---|
+| `_id`, `owner` | string | ObjectIds |
+| `type` | string | provider type key, e.g. `doctor` |
+| `typeLabel` | string | label of that type, e.g. `Clinic` (falls back to the key if the type document is missing) |
+| `name`, `bio` | string | `bio` may be absent |
+| `address` | object | `{line1, city, state, postalCode, country}` |
+| `location` | object | `{type:'Point', coordinates:[longitude, latitude]}` |
+| `clinicPhotoUrls` | string[] | may be empty |
+| `specialties` | string[] | specialty keys |
+| `experienceYears`, `consultationFeePaise` | number | fee in paise |
+| `timezone` | string | IANA, e.g. `Asia/Kolkata` |
+| `nextSlotAt` | string \| null | ISO time of the earliest **future `available`** slot, or `null` when there is none. Booked and cancelled slots never count. Always present. |
+| `distanceMeters` | number | only when the request sent coordinates |
+
+Field order in the JSON is not guaranteed. Example search response:
+
+```json
+{
+  "success": true,
+  "data": {
+    "items": [
+      {
+        "_id": "6ac0f70ba8423a1c4baa9b70",
+        "owner": "6ac0f70ba8423a1c4baa9b6f",
+        "type": "mobile_service",
+        "typeLabel": "Mobile Service",
+        "name": "QuickFix Mobile Care",
+        "address": {"line1":"3 Tech Park Road","city":"Bengaluru","state":"Karnataka","postalCode":"560037","country":"India"},
+        "location": {"type":"Point","coordinates":[77.651465,12.917508]},
+        "clinicPhotoUrls": [],
+        "specialties": ["phone_repair"],
+        "bio": "Screen, battery and charging-port repairs for most phones.",
+        "experienceYears": 7,
+        "consultationFeePaise": 30000,
+        "timezone": "Asia/Kolkata",
+        "nextSlotAt": "2026-10-03T13:00:00.000Z",
+        "distanceMeters": 583.1354396158341
+      }
+    ],
+    "total": 25,
+    "page": 1,
+    "limit": 20
+  }
+}
+```
+
+**GET `/providers/:providerId`**: the public provider shape of an approved provider (including `typeLabel` and `nextSlotAt`), authentication required; 404 otherwise. Optional `longitude` and `latitude` (send both or neither) add `distanceMeters` from that point.
 
 **POST `/ai/search`**
 
@@ -95,7 +183,7 @@ Creates one pending provider per account. Specialty keys must exist for the prov
 {"query":"heart specialist","type":"doctor","useAI":true}
 ```
 
-Returns an existing specialty key or `null`; pass that key into provider search. Exact key/label matches work without AI. If mapping is unavailable/ambiguous, show the returned catalog for manual choice. Search text reaches the AI provider only when `useAI` is true.
+`type` is optional: omitted, the query is matched against the specialties of every active provider type (for example `"Haircut"` returns `haircut`). Returns an existing specialty key or `null`; pass that key into provider search. Exact key/label matches work without AI. If mapping is unavailable/ambiguous, show the returned catalog for manual choice. Search text reaches the AI provider only when `useAI` is true.
 
 ## 4. Schedules and receptionists
 
@@ -129,7 +217,7 @@ Available scoped permissions: `slots.manage`, `appointments.read`, `appointments
 {"providerId":"PROVIDER_ID","specialty":"cardiology","useAI":true}
 ```
 
-Returns `_id`, exactly five `questions`, `source` (`template` or `ai`), and `expiresAt`. Default `useAI` is false. Questions expire after one hour, are owned by the requester, and must match the booked provider. AI errors or missing configuration fall back to the specialty template.
+Works for every provider type: the questions come from the chosen specialty (for example `haircut` for a barber). With `useAI`, doctors get a medical intake prompt and other types a service-intake prompt; only the specialty label and type key reach the AI. Returns `_id`, exactly five `questions`, `source` (`template` or `ai`), and `expiresAt`. Default `useAI` is false. Questions expire after one hour, are owned by the requester, and must match the booked provider. AI errors or missing configuration fall back to the specialty template.
 
 **POST `/appointments` — 201**
 
@@ -144,7 +232,7 @@ Returns `_id`, exactly five `questions`, `source` (`template` or `ai`), and `exp
 
 Answers correspond to question order. The server snapshots the questions/answers and slot times, checks membership/approval/availability, and claims the slot atomically. A losing concurrent booking receives 409. The same UUID with the same inputs returns the original appointment. `online` is reserved for a future implementation and currently rejected.
 
-**GET `/appointments`**: own appointments, paginated, optional `status` (`booked`, `cancelled`, `completed`, `no_show`). To list a clinic's appointments use `providerId=...`, requiring owner or `appointments.read`. Lists omit problem/answers; details require a separate authorized request. Every item keeps `provider` as an id and adds `providerDetails` (the public provider shape above, or `null` if the provider no longer exists); it is returned even after the provider is suspended so patients can still find the clinic. Optional `longitude` and `latitude` (both or neither) add `providerDetails.distanceMeters`.
+**GET `/appointments`**: own appointments, paginated, optional `status` (`booked`, `cancelled`, `completed`, `no_show`). To list a clinic's appointments use `providerId=...`, requiring owner or `appointments.read`. Lists omit problem/answers; details require a separate authorized request. Every item keeps `provider` as an id and adds `providerDetails` (the public provider shape above, including `typeLabel` and `nextSlotAt`, or `null` if the provider no longer exists); it is returned even after the provider is suspended so patients can still find the clinic. Optional `longitude` and `latitude` (both or neither) add `providerDetails.distanceMeters`.
 
 **GET `/appointments/:appointmentId`**: patient, provider owner, or clinic staff with `appointments.read`. Includes `providerDetails` as in the list; optional `longitude` and `latitude` add `providerDetails.distanceMeters`.
 
@@ -185,8 +273,10 @@ Use `fixed` for paise discounts. Empty `assignedUsers` means public; empty `plan
 **`/admin/provider-types`** (`catalog.manage`)
 
 ```json
-{"key":"salon","label":"Salon","active":true}
+{"key":"salon","label":"Salon","active":true,"sortOrder":3}
 ```
+
+`sortOrder` (integer 0–1000, optional) sets the order in the catalog and on the Home category row; new types default to 100. Re-running `npm run seed` resets the five seeded types' `label` and `sortOrder` to the values in section 3 (it never changes `active`).
 
 **`/admin/specialties`** (`catalog.manage`)
 
@@ -194,7 +284,7 @@ Use `fixed` for paise discounts. Empty `assignedUsers` means public; empty `plan
 {"key":"haircare","label":"Hair care","providerType":"salon","questions":["Question 1?","Question 2?","Question 3?","Question 4?","Question 5?"],"active":true}
 ```
 
-Provider type must exist. Shared provider onboarding currently requires certificate/registration fields for every type; add domain-specific validators before launching a non-medical provider type. AI intake instructions currently target medical specialties, so use templates or a domain-specific adapter for future industries.
+Provider type must exist. Shared provider onboarding currently requires certificate/registration fields for every type; add domain-specific validators before launching a non-medical provider type. AI intake uses a medical prompt for `doctor` and a generic service-intake prompt for every other type.
 
 ## 7. Notifications
 

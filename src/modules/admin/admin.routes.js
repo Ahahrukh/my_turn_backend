@@ -23,7 +23,7 @@ const resources = [
   ['permissions', Permission, 'roles.manage', z.object({ key, description: text(300) }).strict(), false],
   ['plans', Plan, 'offers.manage', plan, true],
   ['coupons', Coupon, 'offers.manage', coupon, true],
-  ['provider-types', ProviderType, 'catalog.manage', z.object({ key, label: text(100), active: z.boolean().default(true) }).strict(), true],
+  ['provider-types', ProviderType, 'catalog.manage', z.object({ key, label: text(100), active: z.boolean().default(true), sortOrder: z.number().int().min(0).max(1000).optional() }).strict(), true],
   ['specialties', Specialty, 'catalog.manage', z.object({ key, label: text(100), providerType: key, questions: z.array(text(500)).length(5), active: z.boolean().default(true) }).strict(), true],
 ];
 for (const [path, model, permission, schema, editable] of resources) {
