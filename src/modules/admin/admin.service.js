@@ -1,0 +1,85 @@
+import { User, Provider, Permission, Role, AuditLog, Notification, Appointment, PaymentOrder, Subscription, ProviderType, Plan } from '../../models/index.js';
+import { ensure } from '../../common/errors.js';
+import { transaction } from '../../config/database.js';
+import { pageOf } from '../../common/http.js';
+export async function audit(actor, action, resourceId, session, metadata) {
+  await AuditLog.create([{ actor: actor._id, action, resourceId: String(resourceId), metadata }], { session });
+}
+export async function reviewProvider(actor, providerId, input) {
+  return transaction(async session => {
+    const provider = await Provider.findById(providerId).session(session);
+    ensure(provider, 404, 'NOT_FOUND', 'Provider not found');
+    const allowed = { pending: ['approved', 'rejected'], rejected: ['approved'], approved: ['suspended'], suspended: ['approved', 'rejected'] };
+    ensure(allowed[provider.status].includes(input.status), 409, 'INVALID_STATE', 'Invalid approval transition');
+    provider.status = input.status; provider.reviewReason = input.reason; provider.reviewedBy = actor._id; provider.reviewedAt = new Date(); provider.scheduleVersion += 1;
+    await provider.save({ session });
+    if (input.status === 'approved') await User.updateOne({ _id: provider.owner }, { $addToSet: { roles: provider.type === 'doctor' ? 'doctor' : 'provider' } }, { session });
+    await Notification.create([{ user: provider.owner, type: 'provider_review', title: `Application ${input.status}`, message: input.reason, resourceId: String(provider._id) }], { session });
+    await audit(actor, `provider.${input.status}`, provider._id, session, { reason: input.reason });
+    return provider;
+  });
+}
+export async function setRoles(actor, userId, { roles, addAdmin = false }) {
+  ensure(String(actor._id) !== userId, 409, 'SELF_CHANGE_FORBIDDEN', 'Use another administrator to change your roles');
+  if (!addAdmin) ensure(await Role.countDocuments({ key: { $in: roles } }) === roles.length, 422, 'INVALID_ROLE', 'Roles must exist and be unique');
+  return transaction(async session => {
+    // Serialize role changes, then re-read the actor to prevent concurrent mutual demotion.
+    await Role.updateOne({ key: 'admin' }, { $inc: { adminVersion: 1 } }, { session });
+    const currentActor = await User.findOne({ _id: actor._id, active: true }).session(session);
+    const actorRoles = currentActor ? await Role.find({ key: { $in: currentActor.roles } }).session(session) : [];
+    ensure(actorRoles.some(role => role.permissions.includes('roles.manage')), 403, 'FORBIDDEN', 'Current role management permission required');
+    const target = await User.findById(userId).session(session);
+    ensure(target, 404, 'NOT_FOUND', 'User not found');
+    const nextRoles = addAdmin ? [...new Set([...target.roles, 'admin'])] : roles;
+    if (nextRoles.includes('admin') || target.roles.includes('admin')) {
+      ensure(currentActor.roles.includes('admin'), 403, 'ADMIN_REQUIRED', 'Only an administrator can manage administrator accounts');
+      ensure(target.active, 409, 'INACTIVE_USER', 'Administrator accounts must be active');
+      if (!nextRoles.includes('admin')) ensure(await User.countDocuments({ roles: 'admin', active: true }).session(session) > 1, 409, 'LAST_ADMIN', 'At least one active administrator must remain');
+    }
+    const user = await User.findByIdAndUpdate(userId, { $set: { roles: nextRoles }, $inc: { sessionVersion: 1 } }, { returnDocument: 'after', session }).select('-sessionVersion -billingVersion');
+    await Notification.create([{ user: userId, type: 'roles_updated', title: 'Account access updated', message: 'An administrator updated your account roles. Sign in again to use your new access.' }], { session });
+    await audit(actor, 'user.roles_updated', userId, session, { roles: nextRoles }); return user;
+  });
+}
+export const admins = query => pageOf(User, { roles: 'admin' }, query, 'name email roles active createdAt');
+export async function addAdmin(actor, { userId }) {
+  return setRoles(actor, userId, { addAdmin: true });
+}
+export async function setRolePermissions(actor, key, { permissions }) {
+  ensure(key !== 'admin', 403, 'SYSTEM_ROLE', 'The bootstrap admin role is protected');
+  ensure(await Permission.countDocuments({ key: { $in: permissions } }) === permissions.length, 422, 'INVALID_PERMISSION', 'Permissions must exist and be unique');
+  return transaction(async session => {
+    const role = await Role.findOneAndUpdate({ key }, { $set: { permissions }, $setOnInsert: { system: false } }, { upsert: true, returnDocument: 'after', session });
+    await audit(actor, 'role.permissions_updated', role._id, session, { key, permissions }); return role;
+  });
+}
+export async function saveResource(actor, model, action, input, resourceId) {
+  return transaction(async session => {
+    if (model.modelName === 'Specialty') ensure(await ProviderType.exists({ key: input.providerType }).session(session), 422, 'INVALID_TYPE', 'Provider type must exist');
+    if (model.modelName === 'Coupon') {
+      ensure(await User.countDocuments({ _id: { $in: input.assignedUsers } }).session(session) === input.assignedUsers.length, 422, 'INVALID_USERS', 'Assigned users must exist and be unique');
+      ensure(await Plan.countDocuments({ key: { $in: input.planKeys } }).session(session) === input.planKeys.length, 422, 'INVALID_PLANS', 'Plans must exist and be unique');
+    }
+    let record;
+    if (resourceId) record = await model.findByIdAndUpdate(resourceId, { $set: input }, { returnDocument: 'after', runValidators: true, session });
+    else [record] = await model.create([input], { session });
+    ensure(record, 404, 'NOT_FOUND', 'Resource not found');
+    if (model.modelName === 'Coupon' && record.active && record.assignedUsers.length) {
+      await Notification.create(record.assignedUsers.map(user => ({ user, type: 'offer', title: 'An offer for you', message: `Use coupon ${record.code} on an eligible membership before ${record.endsAt.toISOString()}.`, resourceId: String(record._id) })), { session });
+    }
+    await audit(actor, action, record._id, session); return record;
+  });
+}
+export const users = query => pageOf(User, {}, query, '-sessionVersion -billingVersion');
+export const providers = query => pageOf(Provider, query.status ? { status: query.status } : {}, query, '+certificateUrls +registrationNumber +reviewReason');
+export async function reports({ from, to }) {
+  const range = { $gte: from, $lt: to };
+  const [usersCreated, providersByStatus, appointmentsByStatus, payments, subscriptionsCreated] = await Promise.all([
+    User.countDocuments({ createdAt: range }),
+    Provider.aggregate([{ $match: { createdAt: range } }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
+    Appointment.aggregate([{ $match: { startAt: range } }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
+    PaymentOrder.aggregate([{ $match: { status: 'paid', updatedAt: range } }, { $group: { _id: '$currency', count: { $sum: 1 }, grossAmountPaise: { $sum: '$amountPaise' } } }]),
+    Subscription.countDocuments({ createdAt: range }),
+  ]);
+  return { from, to, usersCreated, providersByStatus, appointmentsByStatus, capturedPayments: payments, subscriptionsCreated };
+}

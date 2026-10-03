@@ -1,0 +1,14 @@
+import { Router } from 'express';
+import { rateLimit } from 'express-rate-limit';
+import { z } from 'zod';
+import { validate, text } from '../../common/http.js';
+import { authenticate } from '../../middleware/auth.js';
+import * as controller from './auth.controller.js';
+const password = z.string().min(8).max(72).refine(v => Buffer.byteLength(v, 'utf8') <= 72, 'Password must be at most 72 bytes');
+const credentials = z.object({ email: z.email().max(254).transform(v => v.toLowerCase()), password }).strict();
+export const authRoutes = Router();
+authRoutes.use(rateLimit({ windowMs: 15 * 60000, limit: 30, standardHeaders: 'draft-8', legacyHeaders: false }));
+authRoutes.post('/register', validate(credentials.extend({ name: text(100).optional(), referralCode: text(40).transform(v => v.toUpperCase()).optional() })), controller.register);
+authRoutes.post('/login', validate(credentials), controller.login);
+authRoutes.post('/refresh', validate(z.object({ refreshToken: z.string().regex(/^[a-f\d]{96}$/) }).strict()), controller.refresh);
+authRoutes.post('/logout', authenticate, controller.logout);
