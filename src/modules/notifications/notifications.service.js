@@ -1,7 +1,8 @@
 import { Notification, Device, Role, User } from '../../models/index.js';
 import { pageOf } from '../../common/http.js';
 import { ensure } from '../../common/errors.js';
-export const list = (user, query) => pageOf(Notification, { user: user._id, ...(query.unreadOnly ? { readAt: null } : {}) }, query, '-pushLease -pushDeliveredTokens');
+// `type` and `resourceId` narrow the inbox, e.g. the Live Queue screen's broadcasts for one token.
+export const list = (user, query) => pageOf(Notification, { user: user._id, ...(query.unreadOnly ? { readAt: null } : {}), ...(query.type ? { type: query.type } : {}), ...(query.resourceId ? { resourceId: query.resourceId } : {}) }, query, '-pushLease -pushDeliveredTokens');
 export async function read(user, notificationId) {
   const result = await Notification.findOneAndUpdate({ _id: notificationId, user: user._id }, { $set: { readAt: new Date() } }, { returnDocument: 'after' });
   ensure(result, 404, 'NOT_FOUND', 'Notification not found'); return result;

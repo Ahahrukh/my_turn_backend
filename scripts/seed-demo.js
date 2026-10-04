@@ -1,7 +1,14 @@
 // Demo data for local testing: approved providers of every type around a point, with bookable slots.
 // Also fills open slots for EVERY approved provider (next 30 days, 09:00–21:00 IST) and gives
 // every user without one a free annual membership, so the whole booking flow can be tested.
-// Safe to re-run: providers are matched by owner email, slots only fill gaps, memberships aren't duplicated.
+// Queue demo: every demo business accepts tokens with realistic opening hours. Demo doctors work two sessions every day
+// (10:00–13:00 and 17:00–20:00) in 10-minute automatic slots, and every doctor (plus every third other business) gets
+// offline (walk-in) bookings filling the start of today's sessions, so the sequential-slot rule is visible: with
+// 10:00–11:10 taken, customers see "Last appointment 11:00–11:10 · Next 11:10". Tokens whose slot has passed are
+// completed, the one in its slot now is being served, the rest wait.
+// Safe to re-run: providers are matched by owner email, slots only fill gaps, memberships aren't duplicated, hours are
+// only set where none are saved (doctors: where no sessions are saved), and a business's queue is only created when it
+// has no tokens today.
 //   npm run seed:demo                     -> around Bengaluru (12.9220, 77.6487)
 //   DEMO_LAT=28.61 DEMO_LNG=77.21 npm run seed:demo   -> around any other point
 import bcrypt from 'bcryptjs';
@@ -9,7 +16,13 @@ import { randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import { pathToFileURL } from 'node:url';
 import { connectDatabase } from '../src/config/database.js';
-import { User, Provider, Slot, Plan, PaymentOrder, Subscription } from '../src/models/index.js';
+import { User, Provider, Slot, Plan, PaymentOrder, Subscription, Token } from '../src/models/index.js';
+import { nextSequence, nextPublicId, prepareTokenCounter } from '../src/common/counters.js';
+import { todayOf } from '../src/modules/queue/queue.logic.js';
+import { sessionsFor } from '../src/modules/businesses/hours.js';
+import { slotMinutesOf } from '../src/modules/businesses/slots.js';
+import { now as clockNow, toTime, zonedDate } from '../src/common/time.js';
+import { ensureBusinessCode } from '../src/modules/businesses/businesses.service.js';
 
 const DEMO_PASSWORD = 'Test@12345';
 const DOCTORS = [
@@ -45,12 +58,30 @@ const SERVICES = [
 ];
 const PROVIDERS = [...DOCTORS.map(row => ['doctor', ...row]), ...SERVICES];
 
+// Opening hours per type: [open, close, break start, break end, closed weekdays (0 = Sunday)], and minutes per customer.
+const HOURS = {
+  doctor: ['09:00', '21:00', '14:00', '15:00', [0]], barber: ['09:00', '21:30', null, null, []], salon: ['10:00', '21:00', null, null, [1]],
+  mobile_service: ['10:00', '20:00', '13:30', '14:00', [0]], lab: ['07:00', '20:00', null, null, []],
+};
+const AVG_MINUTES = { doctor: 12, barber: 20, salon: 30, mobile_service: 25, lab: 8 };
+// Doctors: two sessions every day, 10-minute slots.
+const DOCTOR_SESSIONS = [{ start: '10:00', end: '13:00' }, { start: '17:00', end: '20:00' }];
+const doctorHours = () => [0, 1, 2, 3, 4, 5, 6].map(day => ({ day, isClosed: false, open: '10:00', close: '20:00', sessions: DOCTOR_SESSIONS }));
+const SLOT_MINUTES = { doctor: 10, barber: 20, salon: 30, mobile_service: 20, lab: 10 };
+// Offline bookings created at the start of each of today's sessions (session 1, session 2…): 10:00–11:10 for doctors.
+const OFFLINE_FILL = { doctor: [7, 3], default: [5] };
+const hoursFor = type => {
+  const [open, close, breakStart, breakEnd, closed] = HOURS[type];
+  return [0, 1, 2, 3, 4, 5, 6].map(day => (closed.includes(day) ? { day, isClosed: true } : { day, isClosed: false, open, close, ...(breakStart ? { breakStart, breakEnd } : {}) }));
+};
+const WALK_INS = ['Rahul Sharma', 'Priya Verma', 'Amit Negi', 'Sneha Rawat', 'Vikas Bisht', 'Pooja Thapa', 'Arjun Gupta', 'Neha Joshi', 'Karan Singh', 'Ritu Chauhan'];
 const KM_PER_DEG_LAT = 111.32;
 const emailFor = name => `${name.toLowerCase().replace(/^dr\.?\s*/, '').replace(/[^a-z]+/g, '.')}@demo.myturn.test`;
 
 export async function seedDemo({ lat = 12.922, lng = 77.6487 } = {}) {
   const passwordHash = await bcrypt.hash(DEMO_PASSWORD, 12);
   const kmPerDegLng = KM_PER_DEG_LAT * Math.cos(lat * Math.PI / 180);
+  const demoBusinesses = [];
   for (const [type, name, specialty, experienceYears, fee, bio, north, east, street] of PROVIDERS) {
     const email = emailFor(name);
     const owner = await User.findOneAndUpdate(
@@ -58,8 +89,9 @@ export async function seedDemo({ lat = 12.922, lng = 77.6487 } = {}) {
       { $setOnInsert: { email, passwordHash, roles: [type === 'doctor' ? 'doctor' : 'provider'], name, referralCode: randomBytes(6).toString('hex').toUpperCase(), profileCompleted: true } },
       { upsert: true, returnDocument: 'after' },
     );
+    if (!owner.myTurnId) await User.updateOne({ _id: owner._id, myTurnId: { $exists: false } }, { $set: { myTurnId: await nextPublicId('user', 'MT') } });
     const coordinates = [Number((lng + east / kmPerDegLng).toFixed(6)), Number((lat + north / KM_PER_DEG_LAT).toFixed(6))];
-    await Provider.findOneAndUpdate(
+    const business = await Provider.findOneAndUpdate(
       { owner: owner._id },
       {
         $set: { status: 'approved', location: { type: 'Point', coordinates } },
@@ -71,11 +103,51 @@ export async function seedDemo({ lat = 12.922, lng = 77.6487 } = {}) {
       },
       { upsert: true, returnDocument: 'after' },
     );
+    await Provider.updateOne({ _id: business._id, hours: { $exists: false } }, { $set: { hours: type === 'doctor' ? doctorHours() : hoursFor(type), avgServiceMinutes: AVG_MINUTES[type], isAcceptingTokens: true, rating: Number((3.8 + ((name.length * 7) % 12) / 10).toFixed(1)) } });
+    if (type === 'doctor') await Provider.updateOne({ _id: business._id, 'hours.0.sessions': { $exists: false } }, { $set: { hours: doctorHours() } });
+    await Provider.updateOne({ _id: business._id, slotMinutes: { $exists: false } }, { $set: { slotMinutes: SLOT_MINUTES[type] } });
+    await ensureBusinessCode(business);
+    demoBusinesses.push(business._id);
   }
+  let liveQueues = 0;
+  for (const [index, id] of demoBusinesses.entries()) if ((index < DOCTORS.length || index % 3 === 0) && await seedTodayQueue(id, index)) liveQueues++;
   const providers = await Provider.find({ status: 'approved' }).select('_id').lean();
   let slotsAdded = 0;
   for (const { _id } of providers) slotsAdded += await fillSlots(_id);
-  return { doctors: DOCTORS.length, otherProviders: SERVICES.length, approvedProviders: providers.length, slotsAdded, membershipsGranted: await grantMemberships(), around: [lat, lng] };
+  return { doctors: DOCTORS.length, otherProviders: SERVICES.length, approvedProviders: providers.length, slotsAdded, liveQueues, membershipsGranted: await grantMemberships(), around: [lat, lng] };
+}
+
+/**
+ * Today's offline (walk-in) bookings for one business, in consecutive slots from the start of each session (see
+ * OFFLINE_FILL). Slots already over are completed, the slot running now is being served, later ones wait.
+ * Skipped if the business has tokens today or is closed today.
+ */
+async function seedTodayQueue(businessId, index) {
+  const business = await Provider.findById(businessId).lean();
+  const day = todayOf(business);
+  if (await Token.exists({ business: businessId, serviceDay: day })) return false;
+  const sessions = sessionsFor(business, day);
+  if (!sessions.length) return false;
+  const step = slotMinutesOf(business), now = clockNow().getTime();
+  const fill = OFFLINE_FILL[business.type] ?? OFFLINE_FILL.default;
+  const counterKey = await prepareTokenCounter(businessId, day);
+  let current, n = 0;
+  for (const [i, session] of sessions.entries()) {
+    for (let k = 0; k < (fill[i] ?? 0) && session.start + (k + 1) * step <= session.end; k++, n++) {
+      const minutes = session.start + k * step;
+      const slotStart = zonedDate(day, minutes, business.timezone || 'Asia/Kolkata'), slotEnd = new Date(slotStart.getTime() + step * 60000);
+      const status = slotEnd.getTime() <= now ? 'completed' : slotStart.getTime() <= now ? 'called' : 'waiting';
+      const tokenNumber = await nextSequence(counterKey);
+      const token = await Token.create({
+        business: businessId, customerName: WALK_INS[(n + index) % WALK_INS.length], isWalkIn: true, type: 'queue', serviceDay: day, tokenNumber,
+        slot: toTime(minutes), slotStart, slotEnd, status, active: status !== 'completed',
+        ...(status !== 'waiting' ? { calledAt: slotStart } : {}), ...(status === 'completed' ? { completedAt: slotEnd } : {}),
+      });
+      if (status === 'called') current = token;
+    }
+  }
+  if (current) await Provider.updateOne({ _id: businessId }, { $set: { currentToken: current.tokenNumber, currentTokenDay: day, currentTokenId: current._id, isPaused: false } });
+  return true;
 }
 
 const DAY = 24 * 3600000;

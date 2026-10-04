@@ -1,4 +1,5 @@
-import { Appointment, Provider, Slot, Subscription, Questionnaire, Notification } from '../../models/index.js';
+import { Appointment, Provider, Slot, Questionnaire, Notification } from '../../models/index.js';
+import { requireMembership } from '../billing/billing.service.js';
 import { transaction } from '../../config/database.js';
 import { ensure } from '../../common/errors.js';
 import { pageOf } from '../../common/http.js';
@@ -15,7 +16,7 @@ export async function book(user, input) {
     }
     ensure(user.profileCompleted, 403, 'PROFILE_INCOMPLETE', 'Complete your profile first');
     const now = new Date();
-    ensure(await Subscription.exists({ user: user._id, status: 'active', startAt: { $lte: now }, endAt: { $gt: now } }).session(session), 403, 'SUBSCRIPTION_REQUIRED', 'Buy a membership to book an appointment');
+    await requireMembership(user, session);
     const slot = await Slot.findOne({ _id: input.slotId, status: 'available', startAt: { $gt: now } }).session(session);
     ensure(slot, 409, 'SLOT_UNAVAILABLE', 'Slot is no longer available');
     const provider = await Provider.findOneAndUpdate({ _id: slot.provider, status: 'approved' }, { $inc: { scheduleVersion: 1 } }, { returnDocument: 'after', session });

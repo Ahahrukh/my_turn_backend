@@ -2,9 +2,14 @@ import { Router } from 'express';
 import { z } from 'zod';
 import { validate, text, url, address, location } from '../../common/http.js';
 import { authenticate } from '../../middleware/auth.js';
+import { SEXES } from '../../models/index.js';
 import * as controller from './users.controller.js';
 export const userRoutes = Router();
 userRoutes.use(authenticate);
 userRoutes.get('/me', controller.me);
-userRoutes.put('/me/profile', validate(z.object({ name: text(100), photoUrl: url, address, age: z.number().int().min(0).max(130), sex: z.enum(['male', 'female', 'other', 'prefer_not_to_say']), heightCm: z.number().positive().max(300), weightKg: z.number().positive().max(700), location: location.optional() }).strict()), controller.profile);
+// Name, age and sex complete a profile (with the account's mobile or email); photo, address, height, weight and
+// location are optional extras.
+const age = z.number().int().min(1).max(120), sex = z.enum(SEXES);
+userRoutes.put('/me/profile', validate(z.object({ name: text(100), photoUrl: url.optional(), address: address.optional(), age, sex, heightCm: z.number().positive().max(300).optional(), weightKg: z.number().positive().max(700).optional(), location: location.optional() }).strict()), controller.profile);
+userRoutes.patch('/me', validate(z.object({ name: text(100).optional(), email: z.email().max(254).transform(v => v.toLowerCase()).optional(), age: age.optional(), sex: sex.optional(), photoUrl: url.optional(), city: text(100).optional(), preferences: z.object({ turnAlerts: z.boolean() }).strict().optional() }).strict().refine(v => Object.keys(v).length > 0, 'Send at least one field')), controller.updateMe);
 userRoutes.get('/me/booking-eligibility', controller.eligibility);

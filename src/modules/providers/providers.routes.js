@@ -15,7 +15,7 @@ providerRoutes.get('/', profileRequired, validate(searchSchema, 'query'), contro
 providerRoutes.get('/:providerId', params('providerId'), validate(withNearby(), 'query'), controller.detail);
 providerRoutes.get('/:providerId/slots', params('providerId'), validate(z.object({ from: dateTime, to: dateTime }).refine(v => v.to > v.from && v.to - v.from <= 31 * 86400000, 'Date range must be positive and at most 31 days'), 'query'), controller.slots);
 providerRoutes.post('/:providerId/slots', params('providerId'), validate(z.object({ slots: z.array(z.object({ startAt: dateTime, endAt: dateTime }).strict()).min(1).max(100) }).strict()), controller.createSlots);
-providerRoutes.put('/:providerId/staff', params('providerId'), validate(z.object({ userId: id, permissions: z.array(z.enum(['slots.manage', 'appointments.read', 'appointments.cancel', 'appointments.complete'])).max(4) }).strict()), controller.staff);
+providerRoutes.put('/:providerId/staff', params('providerId'), validate(z.object({ userId: id, permissions: z.array(z.enum(['slots.manage', 'appointments.read', 'appointments.cancel', 'appointments.complete', 'queue.manage'])).max(5) }).strict()), controller.staff);
 
 providerRoutes.post('/:providerId/slots/:slotId/cancel', ...cancelSlotHandlers);
 

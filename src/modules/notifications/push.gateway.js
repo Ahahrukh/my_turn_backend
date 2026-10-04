@@ -5,10 +5,12 @@ export function createPushGateway() {
   return {
     async send(tokens, notification) {
       // Sensitive appointment details belong in the authenticated inbox, not on lock screens.
+      // Turn alerts are time-critical: their titles carry no business or health details, so they are shown as is.
+      const turn = notification.type === 'turn';
       const result = await getMessaging(app).sendEachForMulticast({ tokens,
-        notification: { title: 'My Turn', body: 'You have a new notification. Open My Turn to view it.' },
-        data: { notificationId: String(notification._id) },
-        android: { collapseKey: String(notification._id) },
+        notification: { title: 'My Turn', body: turn ? notification.title : 'You have a new notification. Open My Turn to view it.' },
+        data: { notificationId: String(notification._id), type: String(notification.type ?? ''), resourceId: String(notification.resourceId ?? '') },
+        android: { collapseKey: String(notification._id), ...(turn ? { priority: 'high' } : {}) },
         apns: { headers: { 'apns-collapse-id': String(notification._id) } },
       });
       return result.responses.map(response => ({ success: response.success, code: response.error?.code }));

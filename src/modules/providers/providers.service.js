@@ -1,10 +1,13 @@
-import { Provider, ProviderType, Specialty, Staff, User, Slot, Notification } from '../../models/index.js';
+import { Provider, ProviderType, Specialty, Staff, User, Slot, Notification, Token } from '../../models/index.js';
+import { hoursOf, openNow } from '../businesses/hours.js';
+import { DEFAULT_SLOT_MINUTES, todaySummaries } from '../businesses/slots.js';
+import { WAITING_STATUSES, currentTokenOf, todayOf } from '../queue/queue.logic.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { ensure } from '../../common/errors.js';
 import { transaction } from '../../config/database.js';
 import mongoose from 'mongoose';
 // The only provider shape patients see. Never add select:false fields (certificates, registration, review notes) here.
-export const publicFields = '_id owner type name address location clinicPhotoUrls specialties bio experienceYears consultationFeePaise timezone';
+export const publicFields = '_id owner type name address location clinicPhotoUrls specialties bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isPaused rating currentToken currentTokenDay';
 const publicProjection = Object.fromEntries(publicFields.split(' ').map(key => [key, 1]));
 const geoNear = ({ longitude, latitude }, query, maxDistance) => ({ $geoNear: { near: { type: 'Point', coordinates: [longitude, latitude] }, distanceField: 'distanceMeters', spherical: true, query, ...(maxDistance ? { maxDistance } : {}) } });
 const hasPoint = near => near?.longitude !== undefined && near?.latitude !== undefined;
@@ -17,14 +20,39 @@ const publicStages = () => [
   { $lookup: { from: ProviderType.collection.name, localField: 'type', foreignField: 'key', as: 'providerType', pipeline: [{ $limit: 1 }, { $project: { _id: 0, label: 1 } }] } },
   { $project: { ...publicProjection, distanceMeters: 1, nextSlotAt: { $ifNull: [{ $first: '$nextSlot.startAt' }, null] }, typeLabel: { $ifNull: [{ $first: '$providerType.label' }, '$type'] } } },
 ];
+export const escapeRegex = value => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export const doctorCodeOf = business => (business.type === 'doctor' && business.businessCode ? business.businessCode.replace(/^BUS/, 'MTD') : null);
+/**
+ * Adds the live, time-dependent fields to public business records (computed here so every client gets the same answer):
+ *   hours (the 7 saved days, or the defaults), isOpenNow, currentToken (today's, else null), waitingCount (today's line),
+ *   doctorCode (clinics only), slotMinutes and `availability` (today's time slots: lastBooked, nextSlot, nextSlots,
+ *   remainingToday, isFull, isClosed; see businesses/slots.js).
+ */
+export async function withLiveState(items) {
+  if (!items.length) return items;
+  const days = new Map(items.map(item => [String(item._id), todayOf(item)]));
+  const counts = await Token.aggregate([
+    { $match: { business: { $in: items.map(item => new mongoose.Types.ObjectId(String(item._id))) }, serviceDay: { $in: [...new Set(days.values())] }, status: { $in: WAITING_STATUSES } } },
+    { $group: { _id: { business: '$business', day: '$serviceDay' }, count: { $sum: 1 } } },
+  ]);
+  const waiting = new Map(counts.map(row => [`${row._id.business}|${row._id.day}`, row.count]));
+  const availability = await todaySummaries(items);
+  return items.map(({ currentTokenDay, ...item }) => ({
+    ...item, hours: hoursOf(item), slotMinutes: item.slotMinutes || DEFAULT_SLOT_MINUTES, isOpenNow: openNow(item), currentToken: currentTokenOf({ ...item, currentTokenDay }),
+    waitingCount: waiting.get(`${item._id}|${days.get(String(item._id))}`) ?? 0, doctorCode: doctorCodeOf(item), availability: availability.get(String(item._id)),
+  }));
+}
 export const activeTypeKeys = async () => (await ProviderType.find({ active: true }).select('key').lean()).map(type => type.key);
 // Public providers matching an exact filter; with `near` ({longitude, latitude}) each one also gets `distanceMeters`.
 // Aggregation does not cast, so `_id` values are converted to ObjectIds here.
 async function findPublic(filter, near) {
   const ids = [].concat(filter._id?.$in ?? filter._id).map(value => new mongoose.Types.ObjectId(String(value)));
   const query = { ...filter, _id: { $in: ids } };
-  return Provider.aggregate([hasPoint(near) ? geoNear(near, query) : { $match: query }, ...publicStages()]);
+  return withLiveState(await Provider.aggregate([hasPoint(near) ? geoNear(near, query) : { $match: query }, ...publicStages()]));
 }
+// Public records (with live state) for a list of business ids, whatever their status (a customer keeps seeing where
+// their token was even if the business is later suspended).
+export const findPublicProviders = ids => (ids.length ? findPublic({ _id: { $in: ids } }) : []);
 // Adds `providerDetails` (public provider fields, or null if the provider no longer exists) to appointment-like records.
 // Provider status is not filtered: a patient keeps seeing where their booked clinic is even if it is later suspended.
 export async function withPublicProviders(items, near) {
@@ -51,16 +79,26 @@ export async function apply(user, input) {
     return provider;
   });
 }
+// Upper bound on matches examined when the "open now" filter (computed in code from opening hours) is applied.
+const OPEN_NOW_SCAN_LIMIT = 1000;
+/**
+ * Shared discovery query for /providers and /businesses. `filter` is a Provider match; with `near` results are nearest
+ * first (within `radiusKm` when given), otherwise highest rated first. `openNow` keeps only businesses open right now.
+ */
+export async function searchPublic({ filter, near, radiusKm, page, limit, openNow: onlyOpen = false }) {
+  const first = hasPoint(near) ? [geoNear(near, filter, radiusKm ? radiusKm * 1000 : undefined), { $sort: { distanceMeters: 1, _id: 1 } }] : [{ $match: filter }, { $sort: { rating: -1, name: 1, _id: 1 } }];
+  if (onlyOpen) {
+    const open = (await withLiveState(await Provider.aggregate([...first, { $limit: OPEN_NOW_SCAN_LIMIT }, ...publicStages()]))).filter(item => item.isOpenNow);
+    return { items: open.slice((page - 1) * limit, page * limit), total: open.length, page, limit };
+  }
+  const result = await Provider.aggregate([...first, { $facet: { items: [{ $skip: (page - 1) * limit }, { $limit: limit }, ...publicStages()], count: [{ $count: 'total' }] } }]);
+  return { items: await withLiveState(result[0].items), total: result[0].count[0]?.total || 0, page, limit };
+}
 export async function search(query) {
   const { longitude, latitude, radiusKm, page, limit, specialty, type, name } = query;
   // No `type` means every active provider type (the mixed "Nearby You" list).
-  const filter = { status: 'approved', type: type ?? { $in: await activeTypeKeys() }, ...(specialty ? { specialties: specialty } : {}), ...(name ? { name: { $regex: name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), $options: 'i' } } : {}) };
-  const result = await Provider.aggregate([
-    geoNear({ longitude, latitude }, filter, radiusKm * 1000),
-    { $sort: { distanceMeters: 1, _id: 1 } },
-    { $facet: { items: [{ $skip: (page - 1) * limit }, { $limit: limit }, ...publicStages()], count: [{ $count: 'total' }] } },
-  ]);
-  return { items: result[0].items, total: result[0].count[0]?.total || 0, page, limit };
+  const filter = { status: 'approved', type: type ?? { $in: await activeTypeKeys() }, ...(specialty ? { specialties: specialty } : {}), ...(name ? { name: { $regex: escapeRegex(name), $options: 'i' } } : {}) };
+  return searchPublic({ filter, near: { longitude, latitude }, radiusKm, page, limit });
 }
 export async function detail(providerId, near) {
   const [provider] = await findPublic({ _id: providerId, status: 'approved' }, near);

@@ -1,13 +1,13 @@
 import express from 'express';
 import helmet from 'helmet';
 import cors from 'cors';
-import { rateLimit } from 'express-rate-limit';
 import pinoHttp from 'pino-http';
 import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import { env } from './config/env.js';
 import { logger } from './common/logger.js';
 import { ApiError } from './common/errors.js';
+import { limiter } from './common/rate-limit.js';
 import { errorHandler } from './middleware/errors.js';
 import { authRoutes } from './modules/auth/auth.routes.js';
 import { userRoutes } from './modules/users/users.routes.js';
@@ -21,9 +21,12 @@ import { chatRoutes } from './modules/chat/chat.routes.js';
 import { aiRoutes } from './modules/ai/ai.routes.js';
 import { adminRoutes } from './modules/admin/admin.routes.js';
 import { notificationRoutes } from './modules/notifications/notifications.routes.js';
-export function createApp({ gateway = createGateway(), ai = createAI() } = {}) {
+import { createSmsGateway } from './modules/auth/sms.gateway.js';
+import { businessRoutes } from './modules/businesses/businesses.routes.js';
+import { tokenRoutes } from './modules/queue/queue.routes.js';
+export function createApp({ gateway = createGateway(), ai = createAI(), sms = createSmsGateway() } = {}) {
   const app = express();
-  app.locals.gateway = gateway; app.locals.ai = ai;
+  app.locals.gateway = gateway; app.locals.ai = ai; app.locals.sms = sms;
   app.disable('x-powered-by'); app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
   app.use(pinoHttp({ logger, genReqId: () => randomUUID(), serializers: {
@@ -37,11 +40,13 @@ export function createApp({ gateway = createGateway(), ai = createAI() } = {}) {
   app.get('/ready', (_req, res) => res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }));
   // Signatures must use the unmodified body, before express.json runs.
   app.post('/api/v1/billing/webhook', express.raw({ type: 'application/json', limit: '256kb' }), webhook);
-  app.use('/api', rateLimit({ windowMs: 60000, limit: 200, standardHeaders: 'draft-8', legacyHeaders: false }));
+  app.use('/api', limiter({ windowMs: 60000, limit: 200 }));
   app.use(express.json({ limit: '64kb' }));
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/users', userRoutes);
   app.use('/api/v1/providers', providerRoutes);
+  app.use('/api/v1/businesses', businessRoutes);
+  app.use('/api/v1/tokens', tokenRoutes);
   app.use('/api/v1/appointments', appointmentRoutes);
   app.use('/api/v1/billing', billingRoutes);
   app.use('/api/v1/ai/chats', chatRoutes);

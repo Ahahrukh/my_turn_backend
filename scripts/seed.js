@@ -3,7 +3,9 @@ import { randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import { pathToFileURL } from 'node:url';
 import { connectDatabase } from '../src/config/database.js';
-import { models, User, Permission, Role, Plan, ProviderType, Specialty } from '../src/models/index.js';
+import { models, User, Permission, Role, Plan, ProviderType, Specialty, Provider } from '../src/models/index.js';
+import { nextPublicId } from '../src/common/counters.js';
+import { ensureBusinessCode } from '../src/modules/businesses/businesses.service.js';
 export async function seed({ email, password } = {}) {
   const permissions = ['users.read', 'roles.manage', 'providers.review', 'offers.manage', 'catalog.manage', 'reports.read'];
   for (const key of permissions) await Permission.updateOne({ key }, { $setOnInsert: { key, description: key } }, { upsert: true });
@@ -61,10 +63,24 @@ export async function seed({ email, password } = {}) {
     const normalized = email.toLowerCase();
     const existing = await User.findOne({ email: normalized });
     if (existing && !existing.roles.includes('admin')) throw new Error('Refusing to promote an existing non-admin account through seed');
-    if (!existing) await User.create({ email: normalized, passwordHash: await bcrypt.hash(password, 12), name: 'Administrator', roles: ['admin'], referralCode: randomBytes(6).toString('hex').toUpperCase() });
+    if (!existing) await User.create({ email: normalized, passwordHash: await bcrypt.hash(password, 12), name: 'Administrator', roles: ['admin'], referralCode: randomBytes(6).toString('hex').toUpperCase(), myTurnId: await nextPublicId('user', 'MT') });
   }
   // Index creation is an explicit deployment step, including in production.
+  await migrateIndexes();
   for (const model of Object.values(models)) await model.createIndexes();
+  await backfillPublicIds();
+}
+// Email became optional (mobile OTP accounts), so the old all-documents unique email index is replaced by a partial one.
+async function migrateIndexes() {
+  const existing = await User.collection.indexes().catch(() => []);
+  if (existing.some(index => index.name === 'email_1' && !index.partialFilterExpression)) await User.collection.dropIndex('email_1');
+}
+// Public ids for records created before they existed: users "MT…", businesses "BUS…". Existing ids are never changed.
+async function backfillPublicIds() {
+  for (const user of await User.find({ myTurnId: { $exists: false } }).select('_id').lean()) {
+    await User.updateOne({ _id: user._id, myTurnId: { $exists: false } }, { $set: { myTurnId: await nextPublicId('user', 'MT') } });
+  }
+  for (const business of await Provider.find({ businessCode: { $exists: false } }).select('_id').lean()) await ensureBusinessCode(business);
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try { await connectDatabase(); await seed({ email: process.env.ADMIN_EMAIL, password: process.env.ADMIN_PASSWORD }); console.log('Catalog, roles, plans, and indexes seeded.'); }

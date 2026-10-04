@@ -30,6 +30,7 @@ Only the monthly price was specified; quarterly and annual prices are editable d
 
 ## Implemented flows
 
+- Smart queue (round 1 of the prototype rebuild): mobile number + SMS OTP sign-in (`SMS_PROVIDER` console or MSG91), businesses (`/businesses`: setup, hours, public `BUS…` codes, discovery with open-now), queue tokens (`/businesses/:id/tokens`, `/tokens`: per-day numbering, live position and wait, Call Next, skip, no-show, pause, walk-ins, broadcast, appointment confirm/reject/reschedule, customers, analytics) and turn-alert notifications. Booking is free unless `REQUIRE_SUBSCRIPTION=true`.
 - Email/password registration with optional referral code, login, refresh rotation, and logout from all sessions.
 - Profile with name, photo URL, address, age, sex, height, weight, and optional map coordinates. Membership purchase and booking require a completed profile.
 - Booking eligibility endpoint returns profile requirements, active membership, and a subscription prompt/plans for the app.
@@ -55,7 +56,7 @@ src/
   middleware/            Authentication, permission/profile guards, error handling
   models/                MongoDB schemas and indexes
   modules/
-    auth/ users/ providers/ appointments/
+    auth/ users/ providers/ businesses/ queue/ appointments/
     billing/ ai/ admin/ notifications/
       *.routes.js        Input validation and access policy
       *.controller.js    HTTP-to-service mapping

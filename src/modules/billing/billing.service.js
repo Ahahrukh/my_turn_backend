@@ -3,6 +3,15 @@ import { transaction } from '../../config/database.js';
 import { env } from '../../config/env.js';
 import { ensure } from '../../common/errors.js';
 import { verifySignature } from './payment.gateway.js';
+export const activeSubscription = (user, session) => {
+  const now = new Date();
+  return Subscription.findOne({ user: user._id, status: 'active', startAt: { $lte: now }, endAt: { $gt: now } }).session(session || null).lean();
+};
+/** The membership gate for every booking (slot appointments and queue tokens). Off unless REQUIRE_SUBSCRIPTION=true. */
+export async function requireMembership(user, session) {
+  if (!env.REQUIRE_SUBSCRIPTION) return;
+  ensure(await activeSubscription(user, session), 403, 'SUBSCRIPTION_REQUIRED', 'Buy a membership to book');
+}
 export function addMonths(date, months) {
   const result = new Date(date);
   const day = result.getUTCDate();

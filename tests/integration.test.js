@@ -10,6 +10,8 @@ process.env.MONGODB_URI = 'mongodb://127.0.0.1/test';
 process.env.LOG_LEVEL = 'silent';
 process.env.RAZORPAY_KEY_SECRET = 'test-razorpay-secret';
 process.env.RAZORPAY_WEBHOOK_SECRET = 'test-webhook-secret';
+// This suite covers the membership-gated slot booking flow, so it runs with the gate on.
+process.env.REQUIRE_SUBSCRIPTION = 'true';
 let repl, app, models, services, seed, alice, bob, doctor, otherDoctor, admin, provider, provider2;
 const payments = new Map();
 const api = '/api/v1';
