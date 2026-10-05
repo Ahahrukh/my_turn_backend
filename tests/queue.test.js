@@ -21,7 +21,7 @@ before(async () => {
   staff = await otpLogin(ctx, '9822222222', 'Front Desk');
   stranger = await otpLogin(ctx, '9833333333', 'Stranger');
   customers = [];
-  for (let i = 0; i < 6; i++) customers.push(await otpLogin(ctx, `97000000${i}0`, `Customer ${i + 1}`));
+  for (let i = 0; i < 6; i++) customers.push(await otpLogin(ctx, `97000000${i}0`, `Customer ${String.fromCharCode(65 + i)}`));
 }, { timeout: 240000 });
 after(async () => { await pinClock(); await stop(ctx?.repl); });
 

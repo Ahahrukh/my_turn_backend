@@ -12,7 +12,8 @@ export const SEXES = ['male', 'female', 'other', 'prefer_not_to_say'];
 // Unique only where the value is set: mobile-OTP users have no email, email users may have no mobile.
 const uniqueWhenSet = field => [{ [field]: 1 }, { unique: true, partialFilterExpression: { [field]: { $type: 'string' } } }];
 export const User = make('User', {
-  // Email + password stays for admins and existing accounts; mobile users sign in with an SMS OTP.
+  // Admins sign in with email + password; customers with mobile + password (set at sign-up, after an SMS code verifies
+  // the number). Older mobile accounts made with a code only have no passwordHash until they reset it.
   email: { type: String, lowercase: true, trim: true },
   mobile: { type: String, trim: true }, mobileVerifiedAt: Date,
   passwordHash: { type: String, select: false },
@@ -92,9 +93,11 @@ export const Token = make('Token', {
 ]);
 // Atomic sequences: public ids ("business", "user") and per-business-day token numbers. Day counters expire.
 export const Counter = make('Counter', { key: { type: String, required: true, unique: true }, seq: { type: Number, default: 0 }, expiresAt: Date }, [[{ expiresAt: 1 }, { expireAfterSeconds: 0 }]]);
-// One live SMS one-time-password challenge per mobile number. Only an HMAC of the code is stored.
+// One live SMS one-time-password challenge per mobile number. Only an HMAC of the code is stored. `purpose` scopes the
+// code: "signup" and legacy (unset) codes work only on /auth/otp/verify, "reset" codes only on /auth/password/reset.
+export const OTP_PURPOSES = ['signup', 'reset'];
 export const OtpChallenge = make('OtpChallenge', {
-  mobile: { type: String, required: true, unique: true }, codeHash: { type: String, select: false }, expiresAt: Date,
+  mobile: { type: String, required: true, unique: true }, codeHash: { type: String, select: false }, expiresAt: Date, purpose: { type: String, enum: OTP_PURPOSES },
   attempts: { type: Number, default: 0 }, consumedAt: Date, lastSentAt: Date, windowStartedAt: Date, sendsInWindow: { type: Number, default: 0 },
   purgeAt: Date,
 }, [[{ purgeAt: 1 }, { expireAfterSeconds: 0 }]]);

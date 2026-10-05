@@ -1,6 +1,6 @@
 # API reference
 
-Base URL: production `https://api.myturnindia.com/api/v1`; local development `http://localhost:4000/api/v1` (backend changes reach production only after a deploy). Send JSON and `Authorization: Bearer <accessToken>` unless marked public. Timestamps are ISO 8601 with `Z` or an explicit offset. Calendar **days** are `"YYYY-MM-DD"` and **times** `"HH:MM"` (24-hour), both local to the business (`timezone`, default `Asia/Kolkata`). Monetary values are integer paise. IDs are MongoDB ObjectId strings. Coordinates are always `[longitude, latitude]`. Mobile numbers are returned as `"+91XXXXXXXXXX"`; requests accept any common spelling (`98765 43210`, `09876543210`, `+91 98765-43210`) and reject anything that is not a 10-digit Indian mobile starting 6–9.
+Base URL: production `https://api.myturnindia.com/api/v1`; local development `http://localhost:4000/api/v1` (backend changes reach production only after a deploy). Send JSON and `Authorization: Bearer <accessToken>` unless marked public. Timestamps are ISO 8601 with `Z` or an explicit offset. Calendar **days** are `"YYYY-MM-DD"` and **times** `"HH:MM"` (24-hour), both local to the business (`timezone`, default `Asia/Kolkata`). Monetary values are integer paise. IDs are MongoDB ObjectId strings. Coordinates are always `[longitude, latitude]`. Mobile numbers are returned as `"+91XXXXXXXXXX"`; requests accept any common spelling (`98765 43210`, `09876543210`, `+91 98765-43210`) and reject anything that is not a 10-digit Indian mobile starting 6–9 (field rules and messages: section 1).
 
 Success: `{ "success": true, "data": ... }`. Failure: `{ "success": false, "error": { "code": "...", "message": "...", "details": ..., "requestId": "..." } }`. `message` is user-facing copy that clients may show as is; switch on `code`. Paginated endpoints accept `page=1&limit=20` (maximum 100 unless stated), returning `{items,total,page,limit}`. Validation errors are 422 `VALIDATION_ERROR` (`details: [{field, message}]`), missing authentication 401, forbidden access 403, missing resource 404, conflicts 409 and rate limits 429.
 
@@ -8,61 +8,76 @@ Booking is free: tokens and slot appointments need only a signed-in account unle
 
 ## 1. Authentication and profile
 
-Customers and business owners sign in with their **mobile number and an SMS one-time code** (one flow for login and sign-up). Administrators and existing email accounts keep **email + password**. Both return the same session shape: `{ user, accessToken, refreshToken, expiresIn }` (`expiresIn` in seconds).
+Customers and business owners have a **mobile number + password** account: they set the password at sign-up, an SMS one-time code verifies the number once, later logins use mobile + password, and "Forgot password?" sends a code to set a new one. Administrators and older email accounts keep **email + password**. Older clients may still use the original code-only flow (request a code without `purpose`, verify it to sign in or sign up). Every sign-in returns the same session shape: `{ user, accessToken, refreshToken, expiresIn }` (`expiresIn` in seconds); `/auth/otp/verify` adds `isNewUser`.
+
+**Field rules (shared).** The server enforces these rules, and its 422 `VALIDATION_ERROR` messages (`details[{field, message}]`) are the exact sentences the web (`src/lib/copy.ts`) and Android (`core/copy/Copy.kt`) forms show under the field. They live in `src/common/http.js` (`MESSAGES`, `mobile`, `personName`, `optionalEmail`, `age`, `newPassword`, `otpCode`). Each field reports one message at most.
+
+| field | rule | message(s) |
+|---|---|---|
+| `mobile` | 10 digits starting 6–9; spaces, dashes, `+91`/`91` or a leading `0` are accepted and stripped; normalised to `+91XXXXXXXXXX` | `Enter your 10-digit mobile number.` (missing, not a string, wrong length, over 20 characters) / `Mobile number should start with 6, 7, 8 or 9.` |
+| `name` | trimmed, inner spaces collapsed; 2–100 characters of letters (any script), spaces and `. ' -`, starting with a letter, with at least 2 letters | `Please enter your full name.` (empty or other characters) / `Name should be at least 2 letters.` / `Name should be at most 100 characters.` |
+| `email` | optional; trimmed and lowercased; `""` counts as not given; `local@domain.tld`, at most 254 characters | `This email doesn't look right. Check it or leave it empty.` |
+| `age` | JSON integer 1–120 | `Please enter your age.` (missing or not a number) / `Age should be between 1 and 120.` |
+| `sex` / `gender` | `male`, `female`, `other`, `prefer_not_to_say` | `Please choose one.` |
+| `password` (sign-up, reset) | 8–72 characters (at most 72 UTF-8 bytes), at least one letter (`\p{L}`) and one digit (`0-9`), no leading or trailing space | `Password must be at least 8 characters.` (also when missing on reset) / `Password must be at most 72 characters.` / `Password can't start or end with a space.` / `Use at least one letter and one number.` |
+| `code` | exactly 6 digits | `Enter the 6-digit code.` |
 
 **POST `/auth/otp/request` — public**
 
 ```json
-{"mobile":"98765 43210","intent":"signup"}
+{"mobile":"98765 43210","purpose":"signup"}
 ```
 
-`intent` (`login` | `signup`) is optional and informational. Sends a 6-digit code by SMS and returns
+`purpose` is `signup` (Create account) or `reset` (Forgot password). It is checked before anything is sent:
+
+- `signup` and the number already has an account → `409 MOBILE_TAKEN` "This number already has an account. Please log in." No code is sent.
+- `reset` and no account has the number → `404 ACCOUNT_NOT_FOUND` "We couldn't find an account with this number. Create one instead." No code is sent.
+- No `purpose`: any number gets a code, as before (the original sign-in-or-sign-up flow). `intent` (`login` | `signup`) is still accepted and is informational only.
+
+The code is scoped to the purpose it was requested with: a `signup` code (or one requested without a purpose) works only on `/auth/otp/verify`, and a `reset` code only on `/auth/password/reset`. Using it on the other endpoint returns `401 OTP_INVALID` without spending an attempt. Each number has one live code; a new request (of any purpose) replaces the previous one. Sends a 6-digit code by SMS and returns
 
 ```json
 {"success":true,"data":{"mobile":"+919876543210","expiresIn":300,"resendIn":30,"isNewUser":true}}
 ```
 
-`isNewUser` is `true` when no account has this number: show the sign-up form (name, age, gender, optional email) before or after the code screen. It is the only account information the response reveals. The code is never in the response. Rules: the code expires after `expiresIn` seconds (`OTP_TTL_SECONDS`, default 300); a new code for the same number is allowed after `resendIn` seconds (`OTP_RESEND_SECONDS`, 30–60) and replaces the previous one; at most 5 codes per number per hour; per-IP limits apply as well.
+`isNewUser` is `true` when no account has this number (always `true` for `signup` and `false` for `reset`). The code is never in the response. Rules: the code expires after `expiresIn` seconds (`OTP_TTL_SECONDS`, default 300); a new code for the same number is allowed after `resendIn` seconds (`OTP_RESEND_SECONDS`, 30–60); at most 5 codes per number per hour; per-IP limits apply as well.
 
 | status | code | when |
 |---|---|---|
-| 422 | `VALIDATION_ERROR` | not a valid Indian mobile (`Enter a valid 10-digit mobile number.`) |
+| 422 | `VALIDATION_ERROR` | `mobile` breaks the rules above, or `purpose` is not `signup`/`reset` |
+| 409 | `MOBILE_TAKEN` | `purpose:"signup"` and the number has an account; no code sent |
+| 404 | `ACCOUNT_NOT_FOUND` | `purpose:"reset"` and no account has the number; no code sent |
 | 429 | `OTP_COOLDOWN` | asked again within the cooldown; `details.retryAfterSeconds` |
 | 429 | `OTP_RATE_LIMITED` | too many codes for this number this hour (`details.retryAfterSeconds`), or too many requests from this IP |
 | 502 | `SMS_FAILED` | the SMS provider rejected or timed out; no code is active, retry at once |
 | 503 | `SMS_UNAVAILABLE` | SMS is not configured on this server |
 
-**POST `/auth/otp/verify` — public**
+**POST `/auth/otp/verify` — public** (Create account step 2)
 
 ```json
-{"mobile":"9876543210","code":"482913"}
-{"mobile":"9876543210","code":"482913","name":"Asha Rawat","age":30,"gender":"female","email":"asha@example.com","referralCode":"OPTIONAL"}
+{"mobile":"9876543210","code":"482913","name":"Asha Rawat","age":30,"gender":"female","password":"Asha-pass-2026","email":"asha@example.com","referralCode":"OPTIONAL"}
 ```
 
-Existing numbers: `mobile` + `code` signs in (sign-up fields are ignored). New numbers must also send the sign-up details:
+With a `signup` code a new number must send `name`, `age`, `sex` (or its alias `gender`; sending both with different values is a 422) **and `password`**; `email` and `referralCode` are optional. The account is created with a bcrypt hash of the password (cost 12), `mobileVerifiedAt`, and `profileCompleted: true` (name + mobile + age + sex is a complete, ready-to-book profile). The response is the session plus `isNewUser: true`.
 
-| field | rule |
-|---|---|
-| `name` | required, 1–100 characters |
-| `age` | required, integer 1–120 |
-| `sex` (or its alias `gender`) | required: `male`, `female`, `other`, `prefer_not_to_say` (sending both with different values is a 422) |
-| `email` | optional, valid, unique (`409 EMAIL_TAKEN`) |
-
-If any required field is missing the call returns `422 SIGNUP_DETAILS_REQUIRED` **without using up the code**, so the app can show the sign-up form and call again with the same code (the code stays valid until it is used, expires or runs out of attempts):
+If any required field is missing the call returns `422 SIGNUP_DETAILS_REQUIRED` **without using up the code**, so the app can go back to step 1 and call again with the same code (the code stays valid until it is used, expires or runs out of attempts):
 
 ```json
-{"success":false,"error":{"code":"SIGNUP_DETAILS_REQUIRED","message":"Please enter your name, age and gender to create your account.","details":{"missing":["age","sex"],"isNewUser":true},"requestId":"…"}}
+{"success":false,"error":{"code":"SIGNUP_DETAILS_REQUIRED","message":"Please enter your name, age, gender and a password to create your account.","details":{"missing":["password"],"isNewUser":true},"requestId":"…"}}
 ```
 
-On success the account is created with `profileCompleted: true` (name + mobile + age + sex is a complete, ready-to-book profile) and the response is the session plus `isNewUser` (`true` when this call created the account; send the user to Role choice). `referralCode` is used only when the account is created. Each code allows 5 attempts and works once. `422 VALIDATION_ERROR` covers bad values (age 0 or 121, unknown gender, invalid email).
+`details.missing` lists the absent fields in the order `name`, `age`, `sex`, `password`. Bad values are `422 VALIDATION_ERROR` with the field messages above; they are rejected before the code is checked, so they do not use an attempt either.
+
+Compatibility: an existing number verifying with just `{mobile, code}` (a code requested without a purpose) still signs in (`isNewUser: false`; sign-up fields are ignored). A new number with a code requested without a purpose needs only `name`, `age` and `sex` (message "Please enter your name, age and gender to create your account.", `missing` from `name`, `age`, `sex`); a `password` sent there is stored too.
 
 | status | code | when |
 |---|---|---|
-| 401 | `OTP_INVALID` | wrong code (`details.attemptsLeft`), already used, or no code requested |
+| 401 | `OTP_INVALID` | wrong code (`details.attemptsLeft`), already used, no code requested, or a `reset` code |
 | 401 | `OTP_EXPIRED` | the code expired; request a new one |
-| 429 | `OTP_TOO_MANY_ATTEMPTS` | 5 wrong attempts; request a new code |
-| 422 | `SIGNUP_DETAILS_REQUIRED` | new number, a required sign-up field is missing; `details.missing` lists them (`name`, `age`, `sex`). The code is not consumed |
-| 409 | `EMAIL_TAKEN` | new number, `email` already belongs to another account. The code is not consumed |
+| 429 | `OTP_TOO_MANY_ATTEMPTS` | 5 attempts used (every check of the code counts, including a correct one that fails `SIGNUP_DETAILS_REQUIRED`); request a new code |
+| 422 | `SIGNUP_DETAILS_REQUIRED` | new number, a required sign-up field is missing; `details.missing`. The code is not consumed |
+| 422 | `VALIDATION_ERROR` | a field breaks the rules above; `details[{field, message}]` |
+| 409 | `EMAIL_TAKEN` | new number, `email` already belongs to another account ("This email is already used by another account."). The code is not consumed |
 | 422 | `INVALID_REFERRAL` | unknown referral code (new accounts only) |
 | 403 | `ACCOUNT_INACTIVE` | the account is disabled |
 
@@ -76,13 +91,43 @@ Example response:
 
 Development: with `SMS_PROVIDER=console` the code is written to the API server log (never to a response, and refused in production).
 
-**POST `/auth/register` — public, 201** (email accounts): `{"email":"patient@example.com","password":"A-strong-password","name":"Asha","referralCode":"OPTIONAL"}`. Public signup never accepts roles or permissions. Passwords are limited to 72 UTF-8 bytes.
+**POST `/auth/login` — public** (30 per 15 minutes per IP, shared with `/auth/register`; `429 AUTH_RATE_LIMITED`)
 
-**POST `/auth/login` — public**: `{ "email": "admin@example.com", "password": "…" }` → session. Accounts created by OTP have no password and cannot use this route.
+```json
+{"mobile":"98765 43210","password":"Asha-pass-2026"}
+{"email":"admin@example.com","password":"…"}
+```
+
+Send exactly one of `mobile` or `email`, plus `password` → session `{user, accessToken, refreshToken, expiresIn}`. The password is only compared with the stored hash here (the sign-up rules are not applied), so any wrong password is a 401.
+
+| status | code | message / when |
+|---|---|---|
+| 401 | `INVALID_CREDENTIALS` | mobile: "Mobile number or password is incorrect." (unknown number, wrong password or disabled account); email: "Email or password is incorrect" |
+| 409 | `PASSWORD_NOT_SET` | "Set a password to continue. We'll send a code to your mobile." The number's active account was made with a code only; start the reset flow (`purpose:"reset"`) with the mobile pre-filled |
+| 422 | `VALIDATION_ERROR` | neither field (`mobile`: "Enter your 10-digit mobile number."), both (`mobile`: "Send your mobile number or your email, not both."), a bad mobile, an invalid email, or an empty `password` ("Please enter your password.") / one over 72 bytes |
+
+**POST `/auth/password/reset` — public** (Forgot password step 2; its own limit of 40 per 15 minutes per IP)
+
+```json
+{"mobile":"9876543210","code":"482913","password":"Brand-new-pass-7"}
+```
+
+Needs a code requested with `purpose:"reset"`. Sets the new password (same rules as sign-up), marks the number verified if it was not, **ends every other session** (bumps `sessionVersion`, so old access tokens fail with `401 INVALID_TOKEN`; deletes all refresh tokens and push devices) and returns a new session `{user, accessToken, refreshToken, expiresIn}`: the user is signed in. Re-register the push device afterwards. A code-only account sets its first password this way.
+
+| status | code | when |
+|---|---|---|
+| 422 | `VALIDATION_ERROR` | bad `mobile`, `code` or `password` (field messages above); the code is not used |
+| 401 | `OTP_INVALID` | wrong code (`details.attemptsLeft`), already used, no code requested, or a `signup`/no-purpose code |
+| 401 | `OTP_EXPIRED` | the code expired |
+| 429 | `OTP_TOO_MANY_ATTEMPTS` | 5 attempts used |
+| 404 | `ACCOUNT_NOT_FOUND` | the account no longer exists |
+| 403 | `ACCOUNT_INACTIVE` | the account is disabled |
+
+**POST `/auth/register` — public, 201** (email accounts; not used by the current apps): `{"email":"patient@example.com","password":"A-strong-password","name":"Asha","referralCode":"OPTIONAL"}`. Public signup never accepts roles or permissions. Passwords are 8–72 UTF-8 bytes (the letter + number rule is not applied here).
 
 **POST `/auth/refresh` — public**: `{ "refreshToken": "..." }`. Single-use, rotates; persist the new refresh token. Expires after 30 days.
 
-**POST `/auth/logout`**: ends all sessions of the account and unregisters its push devices.
+**POST `/auth/logout`**: ends all sessions of the account and unregisters its push devices (the same step `/auth/password/reset` uses).
 
 **GET `/users/me`**: own account plus `permissions`. Fields: `_id, name, email?, mobile?, myTurnId?` (public "My Turn ID", `MT` + 6 digits; may be missing on very old accounts until the seed backfills it), `city?, photoUrl?, roles, preferences.turnAlerts, profileCompleted, referralCode`.
 

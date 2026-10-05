@@ -27,7 +27,7 @@ before(async () => {
   await pinClock(at('09:00').toISOString());
   owner = await otpLogin(ctx, '9811100000', 'Dr Slot');
   users = [];
-  for (let i = 0; i < 13; i++) users.push(await otpLogin(ctx, `96000000${String(i).padStart(2, '0')}`, `Patient ${i + 1}`));
+  for (let i = 0; i < 13; i++) users.push(await otpLogin(ctx, `96000000${String(i).padStart(2, '0')}`, `Patient ${String.fromCharCode(65 + i)}`));
 }, { timeout: 240000 });
 after(async () => { await pinClock(); await stop(ctx?.repl); });
 
