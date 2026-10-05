@@ -38,7 +38,7 @@ export function createApp({ gateway = createGateway(), ai = createAI(), sms = cr
   // cookie, so other sites can't act as a signed-in user. Set a comma-separated list to restrict it again.
   const origins = env.CORS_ORIGINS.split(',').map(v => v.trim()).filter(Boolean);
   const allowAll = origins.includes('*');
-  app.use(cors({ origin: (origin, done) => done(!allowAll && origin && !origins.includes(origin) ? new ApiError(403, 'ORIGIN_FORBIDDEN', 'Origin not allowed') : null, true), maxAge: 86400 }));
+  app.use(cors());
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
   app.get('/ready', (_req, res) => res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }));
   // Signatures must use the unmodified body, before express.json runs.
