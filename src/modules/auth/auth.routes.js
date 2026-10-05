@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { validate, text, mobile, personName, optionalEmail, age, newPassword, otpCode, MESSAGES } from '../../common/http.js';
 import { limiter } from '../../common/rate-limit.js';
 import { authenticate } from '../../middleware/auth.js';
-import { SEXES, OTP_PURPOSES } from '../../models/index.js';
+import { SEXES, OTP_PURPOSES, ACCOUNT_TYPES } from '../../models/index.js';
 import * as controller from './auth.controller.js';
 const password = z.string().min(8).max(72).refine(v => Buffer.byteLength(v, 'utf8') <= 72, 'Password must be at most 72 bytes');
 const credentials = z.object({ email: z.email().max(254).transform(v => v.toLowerCase()), password }).strict();
@@ -28,7 +28,8 @@ authRoutes.post('/otp/request', otpLimit(20), validate(z.object({ mobile, purpos
 // New numbers also send the sign-up details (name, age, sex/gender, password for "signup" codes; email optional).
 // `gender` is an alias of `sex`. Field rules and messages are the shared ones in common/http.js.
 const gender = z.enum(SEXES, { error: MESSAGES.gender });
-const signup = { name: personName.optional(), email: optionalEmail, age: age.optional(), sex: gender.optional(), gender: gender.optional(), password: newPassword.optional() };
+// `accountType` ("Joining as": customer | business, default customer) is stored as User.accountIntent.
+const signup = { name: personName.optional(), email: optionalEmail, age: age.optional(), sex: gender.optional(), gender: gender.optional(), password: newPassword.optional(), accountType: z.enum(ACCOUNT_TYPES).optional() };
 authRoutes.post('/otp/verify', otpLimit(40), validate(z.object({ mobile, code: otpCode, ...signup, referralCode: text(40).transform(v => v.toUpperCase()).optional() }).strict()
   .refine(v => !v.sex || !v.gender || v.sex === v.gender, { message: 'Send sex or gender, not two different values', path: ['gender'] })
   .transform(({ gender, ...v }) => ({ ...v, sex: v.sex ?? gender }))), controller.verifyOtp);

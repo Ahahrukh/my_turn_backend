@@ -18,7 +18,7 @@ npm run dev
 
 API: `http://localhost:4000/api/v1`. Liveness: `/health`. Database readiness: `/ready`.
 
-The Compose file is for local development only and binds MongoDB to loopback. The API runs on your host. For production, use an authenticated replica set/Atlas, TLS, appropriate database network rules, and your own secret manager. Set `TRUST_PROXY` to the actual number of trusted reverse-proxy hops. Use exact frontend origins in `CORS_ORIGINS`.
+The Compose file is for local development only and binds MongoDB to loopback. The API runs on your host. For production, use an authenticated replica set/Atlas, TLS, appropriate database network rules, and your own secret manager. Set `TRUST_PROXY` to the actual number of trusted reverse-proxy hops. CORS currently allows every origin (`src/app.js`; `CORS_ORIGINS` is not read), which is safe because auth uses Bearer tokens, not cookies.
 
 Seed creates the admin only when both admin environment variables are supplied, installs indexes, and adds roles, three specialties, and these editable example plans:
 
@@ -71,11 +71,11 @@ Business rules live in services. Controllers use a shared response wrapper. Vali
 
 Set the three Razorpay environment variables. Create an order with a UUID idempotency key, pass the returned `gatewayOrderId`, amount, currency, and public `keyId` to Razorpay Checkout. Post the payment ID/signature and **local order ID** to `/billing/verify`.
 
-Configure `/api/v1/billing/webhook` for `payment.captured` and `order.paid`, with its own webhook secret. Enable capture in your Razorpay account. Verification fetches payment details and requires captured status, correct order, amount, and currency. Webhook and client verification share one atomic activation service. Duplicate deliveries cannot issue additional membership periods.
+Configure `https://api.myturnindia.com/api/v1/billing/webhook` for `payment.captured`, `payment.failed`, `order.paid`, `refund.processed` and `payment.refunded` (optionally `payment.authorized`), with its own webhook secret (`RAZORPAY_WEBHOOK_SECRET`; `RAZORPAY_WEBHOOK_SECRET_PREVIOUS` during a rotation). Events are stored and acknowledged at once, then processed; failures are retried by `npm run worker:notifications` (see `docs/API.md` §4.1). Enable capture in your Razorpay account. Verification fetches payment details and requires captured status, correct order, amount, and currency. Webhook and client verification share one atomic activation service. Duplicate deliveries cannot issue additional membership periods.
 
 This uses one-time purchases with manual renewal, not automatic recurring debit. UPI or another method is recorded from the gateway, not trusted from the client. Prices are integer paise; coupons have a ₹1 minimum payable amount. Coupon eligibility is checked when the order is created; that order's price remains valid if the coupon later expires. Coupons are reusable and have no redemption quota in this version.
 
-If gateway order creation times out after the remote order was created, the local attempt is marked failed. It must be reconciled with Razorpay using its `receipt` (the local order ID) before retrying a real payment. No remote order ID is returned before it is saved locally. Add a durable reconciliation worker as part of production payment operations. Refunds, disputes, auto-renewal, settlement accounting, taxes, and invoicing are not implemented.
+If gateway order creation times out after the remote order was created, the local attempt is marked failed. It must be reconciled with Razorpay using its `receipt` (the local order ID) before retrying a real payment. No remote order ID is returned before it is saved locally. Add a durable reconciliation worker as part of production payment operations. A full refund (made in the Razorpay Dashboard) revokes the membership through the webhook. Issuing refunds from the app, disputes, auto-renewal, settlement accounting, taxes, and invoicing are not implemented.
 
 ## AI and location
 
@@ -104,7 +104,9 @@ npm test
 
 Tests start a temporary MongoDB replica set using `mongodb-memory-server` (first run downloads MongoDB), with mocked Razorpay/OpenAI adapters. They exercise real HTTP routes, transactions, authorization, subscription gating, duplicate payments, concurrent purchases/bookings/schedules, cancellation, receptionists, referrals, coupons, and refresh rotation. They do not make paid API calls.
 
-Run `npm run seed` once per deployment to provision indexes before traffic, including production where automatic index creation is disabled. Production runtime defaults to port 4000. A Dockerfile and GitHub Actions test workflow are included. The built-in rate limiter is per process; use a shared store or edge limiter when running multiple replicas. Add monitoring, backup/restore validation, email verification and password recovery, upload infrastructure, payment reconciliation/refund handling, and deployment-specific privacy controls before launch.
+Run `npm run seed` once per deployment to provision indexes before traffic, including production where automatic index creation is disabled. Production runtime defaults to port 4000. A Dockerfile and GitHub Actions test workflow are included. The built-in rate limiter is per process; use a shared store or edge limiter when running multiple replicas. Add monitoring, backup/restore validation, email verification, payment reconciliation/refund handling, and deployment-specific privacy controls before launch.
+
+Business documents are stored in a private S3 bucket (`UPLOAD_DRIVER=s3`, `AWS_REGION`, `AWS_S3_BUCKET`, optional `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`/`AWS_S3_PREFIX`); clients upload and view through 5-minute presigned URLs, so the bucket needs CORS for `PUT` with `Content-Type` from the web origin. Without AWS settings, development and tests use the `local` driver (files in `./uploads`, git-ignored; refused in production). Travel time uses the Google Distance Matrix API with `GOOGLE_MAPS_SERVER_KEY` (server key restricted to that API) and falls back to an estimate. See `docs/API.md` sections 2.2–2.3 and 3.
 
 Offline appointments are enabled. The data model reserves `online`, but API validation rejects it until a teleconsultation module is implemented. Clinic cancellation closes a slot; patient cancellation reopens it. Completed/no-show appointments must have ended. Suspending a doctor stops discovery and new operations but preserves existing appointments; an operational reassignment/cancellation workflow is needed for those appointments. This is an extensible modular backend, not a promise that future features require no code changes.
 

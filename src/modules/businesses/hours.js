@@ -1,5 +1,5 @@
 // Opening hours and "is it open" rules, shared by discovery, booking and the business screens.
-import { localNow, weekdayOf, toMinutes, addDays, now as clockNow, DEFAULT_TIMEZONE } from '../../common/time.js';
+import { localNow, weekdayOf, toMinutes, addDays, zonedDate, now as clockNow, DEFAULT_TIMEZONE } from '../../common/time.js';
 // Prototype defaults (Business Setup): Sunday closed, other days 10:00–19:00 with a 14:00–15:00 break.
 // Businesses that never saved hours use these.
 export const DEFAULT_HOURS = Object.freeze([0, 1, 2, 3, 4, 5, 6].map(day => Object.freeze(day === 0
@@ -34,3 +34,28 @@ export const bookableDays = business => {
   const today = localNow(timezoneOf(business)).day;
   return Array.from({ length: APPOINTMENT_DAYS_AHEAD + 1 }, (_, i) => addDays(today, i));
 };
+/** How far ahead `nextAvailableAt` looks for the next session start. */
+const NEXT_SESSION_DAYS = 7;
+/**
+ * Effective availability right now (the one implementation; business cards, slots, queue stats and booking use it):
+ *   isAvailable      the owner's manual switch (Provider.isAvailable, default true)
+ *   availableNow     isAvailable AND a session of today is running AND the queue is not paused
+ *   availableUntil   end of the running session when availableNow, else null
+ *   nextAvailableAt  start of the next session (today or the next 7 days) when the business is switched on, not
+ *                    paused and between or after sessions; null when availableNow or when it is switched off by hand
+ */
+export function availabilityNow(business, at = clockNow()) {
+  const timeZone = timezoneOf(business), { day, minutes } = localNow(timeZone, at);
+  const isAvailable = business.isAvailable !== false, paused = Boolean(business.isPaused);
+  const running = sessionsFor(business, day).find(s => minutes >= s.start && minutes < s.end);
+  const availableNow = isAvailable && !paused && Boolean(running);
+  let nextAvailableAt = null;
+  if (isAvailable && !paused && !running) {
+    for (let i = 0; i <= NEXT_SESSION_DAYS && !nextAvailableAt; i++) {
+      const d = addDays(day, i);
+      const next = sessionsFor(business, d).find(s => i > 0 || s.start > minutes);
+      if (next) nextAvailableAt = zonedDate(d, next.start, timeZone);
+    }
+  }
+  return { isAvailable, availableNow, availableUntil: availableNow ? zonedDate(day, running.end, timeZone) : null, nextAvailableAt };
+}

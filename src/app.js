@@ -24,9 +24,12 @@ import { notificationRoutes } from './modules/notifications/notifications.routes
 import { createSmsGateway } from './modules/auth/sms.gateway.js';
 import { businessRoutes } from './modules/businesses/businesses.routes.js';
 import { tokenRoutes } from './modules/queue/queue.routes.js';
-export function createApp({ gateway = createGateway(), ai = createAI(), sms = createSmsGateway() } = {}) {
+import { uploadRoutes } from './modules/uploads/uploads.routes.js';
+import { createStorage } from './modules/uploads/storage.js';
+import { createTravel } from './modules/travel/travel.service.js';
+export function createApp({ gateway = createGateway(), ai = createAI(), sms = createSmsGateway(), storage = createStorage(), travel = createTravel() } = {}) {
   const app = express();
-  app.locals.gateway = gateway; app.locals.ai = ai; app.locals.sms = sms;
+  app.locals.gateway = gateway; app.locals.ai = ai; app.locals.sms = sms; app.locals.storage = storage; app.locals.travel = travel;
   app.disable('x-powered-by'); app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
   app.use(pinoHttp({ logger, genReqId: () => randomUUID(), serializers: {
@@ -34,10 +37,8 @@ export function createApp({ gateway = createGateway(), ai = createAI(), sms = cr
     res: res => ({ statusCode: res.statusCode }),
   }, autoLogging: env.NODE_ENV !== 'test' }));
   app.use((req, res, next) => { res.setHeader('X-Request-Id', req.id); res.setHeader('Cache-Control', 'no-store'); next(); });
-  // CORS_ORIGINS='*' (default) lets any website call the API. Safe because auth is a Bearer token, not a
-  // cookie, so other sites can't act as a signed-in user. Set a comma-separated list to restrict it again.
-  const origins = env.CORS_ORIGINS.split(',').map(v => v.trim()).filter(Boolean);
-  const allowAll = origins.includes('*');
+  // Any website may call the API (CORS allows all origins; CORS_ORIGINS is not read). Safe because auth is a Bearer
+  // token, not a cookie, so other sites can't act as a signed-in user.
   app.use(cors());
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
   app.get('/ready', (_req, res) => res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }));
@@ -56,6 +57,7 @@ export function createApp({ gateway = createGateway(), ai = createAI(), sms = cr
   app.use('/api/v1/ai', aiRoutes);
   app.use('/api/v1/admin', adminRoutes);
   app.use('/api/v1/notifications', notificationRoutes);
+  app.use('/api/v1/uploads', uploadRoutes);
   app.use((_req, _res, next) => next(new ApiError(404, 'NOT_FOUND', 'Endpoint not found')));
   app.use(errorHandler);
   return app;

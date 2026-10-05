@@ -73,7 +73,7 @@ async function consume(challenge, session, now) {
   ensure(consumed.modifiedCount === 1, 401, 'OTP_INVALID', 'That code is wrong or expired. Try again.');
 }
 // Sign-up and sign-in with a "signup" or legacy (no purpose) code; "reset" codes are refused here.
-export async function verifyOtp({ mobile, code, name, email, age, sex, password, referralCode }) {
+export async function verifyOtp({ mobile, code, name, email, age, sex, password, referralCode, accountType }) {
   const now = new Date();
   const challenge = await checkCode({ mobile, code }, { $ne: 'reset' });
   const existing = await User.findOne({ mobile });
@@ -90,12 +90,14 @@ export async function verifyOtp({ mobile, code, name, email, age, sex, password,
   try { return await transaction(async session => {
     await consume(challenge, session, now);
     if (existing) {
-      if (!existing.mobileVerifiedAt) await User.updateOne({ _id: existing._id }, { $set: { mobileVerifiedAt: now } }, { session });
-      return { ...await createSession(existing, session), isNewUser: false };
+      // An existing account keeps its intent; one made before "Joining as" existed takes the one sent now.
+      const set = { ...(existing.mobileVerifiedAt ? {} : { mobileVerifiedAt: now }), ...(accountType && !existing.accountIntent ? { accountIntent: accountType } : {}) };
+      const user = Object.keys(set).length ? await User.findOneAndUpdate({ _id: existing._id }, { $set: set }, { session, returnDocument: 'after' }) : existing;
+      return { ...await createSession(user, session), isNewUser: false };
     }
     const referredBy = referralCode ? await User.findOne({ referralCode, active: true }).session(session) : null;
     // Name, mobile, age and sex are all a booking needs: the account is ready to book (profileCompleted).
-    const [user] = await User.create([{ ...fields, mobile, mobileVerifiedAt: now, name, ...(email ? { email } : {}), age, sex, profileCompleted: true, referredBy: referredBy?._id }], { session });
+    const [user] = await User.create([{ ...fields, mobile, mobileVerifiedAt: now, name, ...(email ? { email } : {}), age, sex, profileCompleted: true, referredBy: referredBy?._id, accountIntent: accountType ?? 'customer' }], { session });
     await Notification.create([{ user: user._id, type: 'welcome', title: 'Welcome to My Turn', message: 'Find a business near you and book your token. We will tell you when to leave home.' }], { session });
     return { ...await createSession(user, session), isNewUser: true };
   }); }

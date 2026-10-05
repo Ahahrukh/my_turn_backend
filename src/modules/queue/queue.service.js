@@ -1,5 +1,5 @@
 import mongoose from 'mongoose';
-import { Provider, Token, User, Notification } from '../../models/index.js';
+import { Provider, ProviderType, Token, User, Notification } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
@@ -7,15 +7,15 @@ import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { addDays, localNow, now as clockNow, toMinutes, zonedDate } from '../../common/time.js';
 import { requireMembership } from '../billing/billing.service.js';
 import { requireProviderAccess, findPublicProviders } from '../providers/providers.service.js';
-import { bookableDays, isOpenDayFor, openNow, timezoneOf } from '../businesses/hours.js';
-import { availabilityFor, offeredSlots } from '../businesses/slots.js';
-import { ACTIVE_STATUSES, LIVE_STATUSES, WAITING_STATUSES, currentTokenOf, minutesUntil, newJoinerWait, positionOf, queueOrder, todayOf, tokenLabel } from './queue.logic.js';
+import { availabilityNow, bookableDays, isOpenDayFor, openNow, timezoneOf } from '../businesses/hours.js';
+import { allSlots, availabilityFor } from '../businesses/slots.js';
+import { ACTIVE_STATUSES, LIVE_STATUSES, WAITING_STATUSES, currentTokenOf, displayCode, leaveByOf, minutesUntil, newJoinerWait, pickTokenCode, positionOf, queueOrder, todayOf, tokenLabel } from './queue.logic.js';
 
 const MANAGE = 'queue.manage';
 const READ = { $in: ['queue.manage', 'appointments.read'] };
 const oid = value => new mongoose.Types.ObjectId(String(value));
 const same = (a, b) => String(a) === String(b);
-const liveTokens = (businessId, day, session) => Token.find({ business: businessId, serviceDay: day, status: { $in: LIVE_STATUSES } }).select('_id tokenNumber status user alertSentAt slotStart slotEnd').session(session || null).lean();
+const liveTokens = (businessId, day, session) => Token.find({ business: businessId, serviceDay: day, status: { $in: LIVE_STATUSES } }).select('_id tokenNumber tokenCode status user alertSentAt slotStart slotEnd').session(session || null).lean();
 
 // ---------- Notifications ----------
 /** Creates inbox notifications (pushed by the notification worker). Turn alerts skip push when the user turned them off. */
@@ -34,7 +34,7 @@ async function alertNearTurn(business, session) {
   const due = order.line.filter(token => token.user && !token.alertSentAt && positionOf(token, order, business).peopleAhead <= env.TURN_ALERT_AHEAD);
   if (!due.length) return;
   await Token.updateMany({ _id: { $in: due.map(t => t._id) } }, { $set: { alertSentAt: new Date() } }, { session });
-  await notify(due.map(token => ({ user: token.user, type: 'turn', title: "It's almost your turn", message: `Token ${tokenLabel(token.tokenNumber)} · ${business.name}. Leave home now — your turn is approaching.`, resourceId: token._id })), session);
+  await notify(due.map(token => ({ user: token.user, type: 'turn', title: "It's almost your turn", message: `Token ${displayCode(token)} · ${business.name}. Leave home now — your turn is approaching.`, resourceId: token._id })), session);
 }
 
 // ---------- Views ----------
@@ -46,9 +46,9 @@ export async function queueStats(business, session) {
   const nextSlot = availability.next[0] ?? null;
   return {
     businessId: String(business._id), day, currentToken: currentTokenOf(business), isPaused: Boolean(business.isPaused), isAcceptingTokens: business.isAcceptingTokens !== false,
-    isOpenNow: openNow(business), avgServiceMinutes: business.avgServiceMinutes || 15, slotMinutes: availability.slotMinutes, waitingCount: order.line.length,
+    isOpenNow: openNow(business), ...availabilityNow(business), avgServiceMinutes: business.avgServiceMinutes || 15, slotMinutes: availability.slotMinutes, waitingCount: order.line.length,
     arrivedCount: order.line.filter(t => t.status === 'arrived').length, issuedToday,
-    nowServing: order.serving ? { tokenNumber: order.serving.tokenNumber, tokenLabel: tokenLabel(order.serving.tokenNumber), slotStart: order.serving.slotStart ?? null, slotEnd: order.serving.slotEnd ?? null } : null,
+    nowServing: order.serving ? { tokenNumber: order.serving.tokenNumber, tokenLabel: tokenLabel(order.serving.tokenNumber), tokenCode: order.serving.tokenCode ?? null, slotStart: order.serving.slotStart ?? null, slotEnd: order.serving.slotEnd ?? null } : null,
     // Someone booking now gets `nextSlot`: their wait is the time until it starts.
     lastBooked: availability.lastBooked, nextSlot, remainingToday: availability.remainingToday,
     estimatedWaitMinutes: nextSlot ? minutesUntil(nextSlot.startAt) : newJoinerWait(order, business), updatedAt: new Date(),
@@ -56,7 +56,8 @@ export async function queueStats(business, session) {
 }
 const viewFields = ({ idempotencyKey, active, __v, ...token }) => token;
 /**
- * Token records as the API returns them: tokenLabel ("A12"), isExpired (still active but its day has passed),
+ * Token records as the API returns them: tokenCode ("TKN910MT", null on older tokens), tokenLabel ("A12"), isExpired
+ * (still active but its day has passed), the travel fields (null when unknown), leaveBy, recommendation,
  * businessDetails (public business card) and, for today's tokens in the line, `live` (position and wait).
  * `forBusiness` adds the customer's name, mobile and My Turn ID.
  */
@@ -76,7 +77,9 @@ async function views(tokens, { forBusiness = false, session } = {}) {
     const order = orders.get(String(token.business));
     const position = order && token.serviceDay === today ? positionOf(token, order, business) : null;
     return {
-      ...viewFields(token), tokenLabel: tokenLabel(token.tokenNumber), isExpired: ACTIVE_STATUSES.includes(token.status) && token.serviceDay < today,
+      ...viewFields(token), tokenCode: token.tokenCode ?? null, tokenLabel: tokenLabel(token.tokenNumber), isExpired: ACTIVE_STATUSES.includes(token.status) && token.serviceDay < today,
+      distanceMeters: token.distanceMeters ?? null, travelMinutes: token.travelMinutes ?? null, travelSource: token.travelSource ?? null, travelComputedAt: token.travelComputedAt ?? null,
+      leaveBy: leaveByOf(token), recommendation: token.recommendation ?? null,
       businessDetails: business,
       live: position && { currentToken: business.currentToken, isPaused: Boolean(business.isPaused), slotStart: token.slotStart ?? null, slotEnd: token.slotEnd ?? null, ...position, isAlmostYourTurn: position.peopleAhead <= env.TURN_ALERT_AHEAD },
       ...(forBusiness ? { customer: token.user ? customers.get(String(token.user)) ?? null : null } : {}),
@@ -91,13 +94,24 @@ async function approvedBusiness(businessId, session) {
   ensure(business, 404, 'BUSINESS_UNAVAILABLE', 'This business is not taking tokens');
   return business;
 }
-/** Next number in the business's sequence for the day, then the token (inside the caller's transaction; the caller
- *  runs prepareTokenCounter before starting it). */
+/** A random token code still free on `day` (409 TOKEN_CODES_EXHAUSTED when all 1000 are used). `keep` is kept when free. */
+async function freeTokenCode(businessId, day, session, keep) {
+  const used = await Token.distinct('tokenCode', { business: businessId, serviceDay: day, tokenCode: { $type: 'string' } }).session(session || null);
+  if (keep && !used.includes(keep)) return keep;
+  const code = pickTokenCode(used);
+  ensure(code, 409, 'TOKEN_CODES_EXHAUSTED', 'This business has no token codes left for this day. Please pick another day.');
+  return code;
+}
+/** Next number in the business's sequence for the day and a free token code, then the token (inside the caller's
+ *  transaction; the caller runs prepareTokenCounter before starting it). */
 async function issueToken(business, counterKey, fields, session) {
   const tokenNumber = await nextSequence(counterKey, { session });
-  const [token] = await Token.create([{ ...fields, business: business._id, tokenNumber, active: ACTIVE_STATUSES.includes(fields.status) }], { session });
+  const tokenCode = await freeTokenCode(business._id, fields.serviceDay, session);
+  const [token] = await Token.create([{ ...fields, business: business._id, tokenNumber, tokenCode, active: ACTIVE_STATUSES.includes(fields.status) }], { session });
   return token;
 }
+/** The "before you come" advice of the business's type (copied onto its tokens). */
+const recommendationFor = async business => (await ProviderType.findOne({ key: business.type }).select('recommendation').lean())?.recommendation;
 const hasActiveToken = (businessId, userId, day, session, exceptId) => Token.exists({ business: businessId, user: userId, serviceDay: day, active: true, ...(exceptId ? { _id: { $ne: exceptId } } : {}) }).session(session || null);
 const alreadyActive = () => new ApiError(409, 'TOKEN_ALREADY_ACTIVE', 'You already have a token here today.');
 async function replay(createdBy, idempotencyKey, matches) {
@@ -118,31 +132,29 @@ function requestedStart(business, day, value) {
 /** The business-local day of an ISO `slotStart` (used when no `day` is sent). */
 const dayOfStart = (business, value) => (value instanceof Date ? localNow(timezoneOf(business), value).day : undefined);
 /**
- * The slot a booking takes: the requested one if it is currently offered, otherwise the first next slot.
- * A requested slot on the grid that is still ahead but already booked (or behind the last booking) is SLOT_TAKEN;
- * anything else (off the grid, in the past, outside the sessions, not offered yet) is SLOT_UNAVAILABLE.
+ * The slot a booking takes: the requested one if it is free (any free slot of the day, gaps included), otherwise
+ * the earliest free slot. A requested slot that is already booked is SLOT_TAKEN; anything else (off the 10-minute grid,
+ * in the past, outside the sessions, not a bookable day) is SLOT_UNAVAILABLE.
  */
 function pickSlot(availability, requested) {
   if (requested == null) {
     if (!availability.next[0]) throw noSlotsLeft(availability);
     return availability.next[0];
   }
-  const match = offeredSlots(availability).find(slot => slot.startAt.getTime() === requested);
-  if (match) return match;
-  const step = availability.slotMinutes * 60000;
-  const session = availability.sessions.find(s => requested >= s.startAt.getTime() && requested + step <= s.endAt.getTime() && (requested - s.startAt.getTime()) % step === 0);
-  const first = session?.next[0];
-  const taken = session && availability.isBookable && requested >= clockNow().getTime() && (!first || requested < first.startAt.getTime());
-  if (taken) throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick the next available slot.', availability);
-  throw slotError('SLOT_UNAVAILABLE', 'That time is not available. Please pick one of the next available slots.', availability);
+  const slot = allSlots(availability).find(s => s.startAt.getTime() === requested);
+  if (slot?.status === 'free') return slot;
+  if (slot?.status === 'taken') throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick another free slot.', availability);
+  throw slotError('SLOT_UNAVAILABLE', 'That time is not available. Please pick one of the free slots.', availability);
 }
 const isSlotClash = error => error?.code === 11000 && (error.keyPattern?.slotStart || /slotStart/.test(error.message ?? ''));
+const isCodeClash = error => error?.code === 11000 && (error.keyPattern?.tokenCode || /tokenCode/.test(error.message ?? ''));
 const SLOT_RETRIES = 5;
 /**
- * Issues a token in the day's next slot (or the requested one) inside a transaction. Two bookings can never hold the
- * same slot: the per-day counter increment makes concurrent bookings of a business-day conflict (the transaction is
- * retried with fresh availability), and the unique {business, slotStart} index on active tokens is the final guard.
- * On a clash a "take the next slot" booking retries; a booking for a specific slot gets SLOT_TAKEN.
+ * Issues a token in the day's earliest free slot (or the requested one) inside a transaction. Two bookings can never
+ * hold the same slot: the per-day counter increment makes concurrent bookings of a business-day conflict (the
+ * transaction is retried with fresh availability), and the unique {business, slotStart} index on active tokens is the
+ * final guard. On a clash a "take the next slot" booking retries; a booking for a specific slot gets SLOT_TAKEN. A token
+ * code clash (unique {business, serviceDay, tokenCode}) retries with a new code.
  */
 async function bookSlot(business, day, requested, counterKey, fields, after) {
   for (let attempt = 1; ; attempt++) {
@@ -154,29 +166,40 @@ async function bookSlot(business, day, requested, counterKey, fields, after) {
         return token;
       });
     } catch (error) {
+      if (isCodeClash(error) && attempt < SLOT_RETRIES) continue;
       if (!isSlotClash(error)) throw error;
-      if (requested != null || attempt >= SLOT_RETRIES) throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick the next available slot.', await availabilityFor(business, day));
+      if (requested != null || attempt >= SLOT_RETRIES) throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick another free slot.', await availabilityFor(business, day));
     }
   }
 }
-/** Chooses the service day and checks the business rules for a customer booking. */
+const notAvailable = () => new ApiError(409, 'NOT_AVAILABLE', 'This business is not available right now. Please try again later or book for another day.');
+/**
+ * Chooses the service day and checks the business rules for a customer booking. Booking for today needs the business
+ * to be available now (switched on, inside a session, not paused: hours.availabilityNow); later days only need an
+ * open day.
+ */
 function bookingDay(business, input) {
   ensure(business.isAcceptingTokens !== false, 409, 'NOT_ACCEPTING_TOKENS', 'This business is not accepting tokens right now.');
   const today = todayOf(business);
   if (input.type === 'queue') {
     ensure(!business.isPaused, 409, 'QUEUE_PAUSED', 'The queue is paused right now. Please try again in a little while.');
     ensure(isOpenDayFor(business, today), 409, 'BUSINESS_CLOSED', 'This business is closed today.');
+    if (!availabilityNow(business).availableNow) throw notAvailable();
     return { serviceDay: today, status: 'waiting' };
   }
   const day = input.day ?? dayOfStart(business, input.slotStart);
   ensure(day, 422, 'DAY_REQUIRED', 'Choose a day for the appointment.');
   ensure(bookableDays(business).includes(day), 422, 'INVALID_DAY', 'Appointments can be booked for today and the next two days.');
   ensure(isOpenDayFor(business, day), 409, 'BUSINESS_CLOSED', 'This business is closed on that date. Please pick another day.');
+  if (day === today && !availabilityNow(business).availableNow) throw notAvailable();
   return { serviceDay: day, status: 'pending' };
 }
+/** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
+const originOf = (user, near) => (near?.latitude !== undefined && near?.longitude !== undefined ? { latitude: near.latitude, longitude: near.longitude }
+  : user.location?.coordinates?.length === 2 ? { longitude: user.location.coordinates[0], latitude: user.location.coordinates[1] } : null);
 /** Whether a stored token answers the same booking request (for idempotent retries). */
 const sameSlot = (token, value) => value == null || (typeof value === 'string' ? token.slot === value : new Date(token.slotStart).getTime() === value.getTime());
-export async function book(user, businessId, input) {
+export async function book(user, businessId, { latitude, longitude, ...input }, travel) {
   input = { ...input, slotStart: input.slotStart ?? input.slot };
   const sameRequest = t => same(t.business, businessId) && t.type === input.type && (!input.day || t.serviceDay === input.day) && sameSlot(t, input.slotStart);
   const previous = await replay(user._id, input.idempotencyKey, sameRequest);
@@ -188,9 +211,11 @@ export async function book(user, businessId, input) {
   const counterKey = await prepareTokenCounter(business._id, placement.serviceDay);
   try {
     if (await hasActiveToken(business._id, user._id, placement.serviceDay)) throw alreadyActive();
-    const token = await bookSlot(business, placement.serviceDay, requested, counterKey, { status: placement.status, user: user._id, createdBy: user._id, customerName: user.name, customerPhone: user.mobile, type: input.type, note: input.note, idempotencyKey: input.idempotencyKey }, async (created, session) => {
+    // Network work happens before the booking transaction: travel time and the type's recommendation.
+    const [trip, recommendation] = await Promise.all([travel ? travel.travelFor(originOf(user, { latitude, longitude }), business) : null, recommendationFor(business)]);
+    const token = await bookSlot(business, placement.serviceDay, requested, counterKey, { status: placement.status, user: user._id, createdBy: user._id, customerName: user.name, customerPhone: user.mobile, type: input.type, note: input.note, idempotencyKey: input.idempotencyKey, recommendation, ...(trip ?? {}) }, async (created, session) => {
       if (await hasActiveToken(business._id, user._id, placement.serviceDay, session, created._id)) throw alreadyActive();
-      const label = tokenLabel(created.tokenNumber);
+      const label = displayCode(created);
       await notify(input.type === 'queue'
         ? [{ user: user._id, type: 'booking', title: 'You joined the queue', message: `Token ${label} issued at ${business.name} for ${created.slot}. Track your turn live in My Bookings.`, resourceId: created._id }]
         : [{ user: user._id, type: 'booking', title: 'Booking requested', message: `Token ${label} requested for ${created.serviceDay} at ${created.slot}. Waiting for ${business.name} to confirm.`, resourceId: created._id },
@@ -205,7 +230,8 @@ export async function book(user, businessId, input) {
     throw alreadyActive();
   }
 }
-/** Offline / walk-in customer added by the business: today's next slot by default, or `slotStart`, or another `day`. */
+/** Offline / walk-in customer added by the business: today's earliest free slot by default, or any free `slotStart`
+ *  (gaps included), or another `day`. Allowed while paused or switched off (staff keep running the day). */
 export async function walkIn(actor, businessId, input) {
   const customerPhone = input.customerPhone ?? input.mobile;
   const previous = await replay(actor._id, input.idempotencyKey, t => same(t.business, businessId) && t.customerName === input.customerName);
@@ -217,16 +243,39 @@ export async function walkIn(actor, businessId, input) {
   ensure(isOpenDayFor(business, day), 409, 'BUSINESS_CLOSED', 'The business is closed on that date. Please pick another day.');
   const counterKey = await prepareTokenCounter(business._id, day);
   const isToday = day === today;
-  const token = await bookSlot(business, day, requestedStart(business, day, input.slotStart), counterKey, { status: isToday ? 'waiting' : 'confirmed', ...(isToday ? {} : { confirmedAt: new Date() }), isWalkIn: true, createdBy: actor._id, customerName: input.customerName, customerPhone, type: isToday ? 'queue' : 'appointment', note: input.note, idempotencyKey: input.idempotencyKey });
+  const recommendation = await recommendationFor(business);
+  const token = await bookSlot(business, day, requestedStart(business, day, input.slotStart), counterKey, { status: isToday ? 'waiting' : 'confirmed', ...(isToday ? {} : { confirmedAt: new Date() }), isWalkIn: true, createdBy: actor._id, customerName: input.customerName, customerPhone, type: isToday ? 'queue' : 'appointment', note: input.note, idempotencyKey: input.idempotencyKey, recommendation });
   return view(token, { forBusiness: true });
 }
 
 // ---------- Customer reads and actions ----------
-export async function mine(user, { page, limit }) {
+// ---------- Travel refresh ----------
+/** Recompute travel for a token at most this often (Google answers are also cached per place, travel.service). */
+export const TRAVEL_REFRESH_MS = 60000;
+/**
+ * With `near` ({latitude, longitude} sent by the customer's app), refreshes the stored travel fields of the customer's
+ * own active tokens whose travel is older than TRAVEL_REFRESH_MS. Returns the (possibly updated) lean tokens.
+ */
+async function refreshTravel(user, tokens, near, travel) {
+  if (!travel || near?.latitude === undefined || near?.longitude === undefined) return tokens;
+  const at = clockNow().getTime();
+  const due = tokens.filter(t => same(t.user, user._id) && t.active && (!t.travelComputedAt || at - new Date(t.travelComputedAt).getTime() >= TRAVEL_REFRESH_MS));
+  if (!due.length) return tokens;
+  const businesses = new Map((await Provider.find({ _id: { $in: [...new Set(due.map(t => String(t.business)))] } }).select('_id location').lean()).map(b => [String(b._id), b]));
+  const updates = new Map();
+  for (const token of due) {
+    const trip = await travel.travelFor({ latitude: near.latitude, longitude: near.longitude }, businesses.get(String(token.business)));
+    if (!trip) continue;
+    await Token.updateOne({ _id: token._id }, { $set: trip });
+    updates.set(String(token._id), trip);
+  }
+  return tokens.map(t => (updates.has(String(t._id)) ? { ...t, ...updates.get(String(t._id)) } : t));
+}
+export async function mine(user, { page, limit, latitude, longitude }, travel) {
   const today = localNow().day;
   const activeFilter = { user: user._id, active: true, serviceDay: { $gte: addDays(today, -1) } };
   const [active, historyItems, total] = await Promise.all([
-    Token.find(activeFilter).sort({ serviceDay: 1, tokenNumber: 1 }).limit(50).lean(),
+    Token.find(activeFilter).sort({ serviceDay: 1, slotStart: 1, tokenNumber: 1 }).limit(50).lean().then(list => refreshTravel(user, list, { latitude, longitude }, travel)),
     Token.find({ user: user._id, $nor: [activeFilter] }).sort({ serviceDay: -1, createdAt: -1 }).skip((page - 1) * limit).limit(limit).lean(),
     Token.countDocuments({ user: user._id, $nor: [activeFilter] }),
   ]);
@@ -239,9 +288,9 @@ async function findToken(tokenId, session) {
   ensure(token, 404, 'NOT_FOUND', 'Token not found');
   return token;
 }
-export async function detail(user, tokenId) {
+export async function detail(user, tokenId, near, travel) {
   const token = await findToken(tokenId);
-  if (same(token.user, user._id)) return view(token);
+  if (same(token.user, user._id)) return view((await refreshTravel(user, [token.toObject()], near, travel))[0]);
   await requireProviderAccess(user, token.business, READ);
   return view(token, { forBusiness: true });
 }
@@ -267,7 +316,7 @@ export async function cancel(user, tokenId, { reason } = {}) {
     if (!['pending', 'waiting', 'confirmed', 'arrived'].includes(token.status)) throw invalidState('This token can no longer be cancelled.');
     setStatus(token, 'cancelled', { cancelledAt: new Date(), cancelledBy: user._id, cancellationReason: reason });
     await token.save({ session });
-    await notify([{ user: business.owner, type: 'queue', title: 'Token cancelled', message: `${token.customerName || 'A customer'} cancelled token ${tokenLabel(token.tokenNumber)}.`, resourceId: token._id }], session);
+    await notify([{ user: business.owner, type: 'queue', title: 'Token cancelled', message: `${token.customerName || 'A customer'} cancelled token ${displayCode(token)}.`, resourceId: token._id }], session);
     return token;
   });
   return view(token);
@@ -284,14 +333,14 @@ export async function arrive(user, tokenId) {
     if (token.serviceDay !== todayOf(business)) throw invalidState('You can only check in on the day of your token.');
     setStatus(token, 'arrived', { arrivedAt: new Date() });
     await token.save({ session });
-    if (isCustomer) await notify([{ user: business.owner, type: 'queue', title: 'Customer has arrived', message: `${token.customerName || 'Your customer'} (token ${tokenLabel(token.tokenNumber)}) has checked in at ${business.name}.`, resourceId: token._id }], session);
+    if (isCustomer) await notify([{ user: business.owner, type: 'queue', title: 'Customer has arrived', message: `${token.customerName || 'Your customer'} (token ${displayCode(token)}) has checked in at ${business.name}.`, resourceId: token._id }], session);
     return token;
   });
   return view(token, { forBusiness: !isCustomer });
 }
 
 // ---------- Business actions ----------
-const label = token => tokenLabel(token.tokenNumber);
+const label = displayCode;
 const ACTIONS = {
   complete: { from: ['called'], to: 'completed', at: 'completedAt' },
   skip: { from: ['called'], to: 'skipped', at: 'skippedAt', notice: (t, b) => ({ type: 'queue', title: 'Your token was skipped', message: `Token ${label(t)} was skipped at ${b.name}. Please check in at the counter.` }) },
@@ -368,12 +417,14 @@ export async function reschedule(user, tokenId, input) {
       if (!['pending', 'confirmed'].includes(token.status) || token.type !== 'appointment') throw invalidState('Only pending or confirmed appointments can be rescheduled.');
       ensure(bookableDays(business).includes(input.day), 422, 'INVALID_DAY', 'Appointments can be moved to today or the next two days.');
       ensure(isOpenDayFor(business, input.day), 409, 'BUSINESS_CLOSED', 'This business is closed on that date. Please pick another day.');
-      // The new time must be one of the day's offered next slots (the token's own slot does not count as booked).
+      // The new time must be a free slot of that day (the token's own slot does not count as booked).
       const slot = pickSlot(await availabilityFor(business, input.day, { session, exceptId: token._id }), requestedStart(business, input.day, input.slotStart ?? input.slot));
       if (token.user && await hasActiveToken(business._id, token.user, input.day, session, token._id)) throw alreadyActive();
-      // A different day means a number from that day's sequence.
-      const tokenNumber = input.day === token.serviceDay ? token.tokenNumber : await nextSequence(counterKey, { session });
-      setStatus(token, 'confirmed', { serviceDay: input.day, slot: slot.start, slotStart: slot.startAt, slotEnd: slot.endAt, tokenNumber, rescheduledAt: new Date(), confirmedAt: token.confirmedAt ?? new Date(), alertSentAt: undefined });
+      // A different day means a number from that day's sequence, and the code is kept unless that day already uses it.
+      const moved = input.day !== token.serviceDay;
+      const tokenNumber = moved ? await nextSequence(counterKey, { session }) : token.tokenNumber;
+      const tokenCode = moved ? await freeTokenCode(business._id, input.day, session, token.tokenCode) : token.tokenCode;
+      setStatus(token, 'confirmed', { serviceDay: input.day, slot: slot.start, slotStart: slot.startAt, slotEnd: slot.endAt, tokenNumber, tokenCode, rescheduledAt: new Date(), confirmedAt: token.confirmedAt ?? new Date(), alertSentAt: undefined });
       await token.save({ session });
       await notify([{ user: token.user, type: 'booking', title: 'Appointment rescheduled', message: `Your appointment at ${business.name} has moved to ${input.day} at ${slot.start}. Your token is ${label(token)}.`, resourceId: token._id }], session);
       return token;
@@ -390,6 +441,12 @@ export async function pause(user, businessId, { paused }) {
   const business = await Provider.findByIdAndUpdate(businessId, { $set: { isPaused: paused } }, { returnDocument: 'after' }).lean();
   return queueStats(business);
 }
+/** The "Available / Not available" switch (owner or staff with queue.manage). Existing tokens are kept. */
+export async function setAvailability(user, businessId, { available }) {
+  await requireProviderAccess(user, businessId, MANAGE);
+  const business = await Provider.findByIdAndUpdate(businessId, { $set: { isAvailable: available } }, { returnDocument: 'after' }).lean();
+  return queueStats(business);
+}
 /** Sends `message` to every registered customer holding an active token today. */
 export async function broadcast(user, businessId, { message }) {
   const business = await requireProviderAccess(user, businessId, MANAGE);
@@ -400,12 +457,13 @@ export async function broadcast(user, businessId, { message }) {
 }
 
 // ---------- Business reads ----------
-export async function listForBusiness(user, businessId, { day, from, to, status, page, limit }) {
+export async function listForBusiness(user, businessId, { day, from, to, status, code, page, limit }) {
   const business = await requireProviderAccess(user, businessId, READ);
   const today = todayOf(business);
-  const dayFilter = from || to ? { $gte: from ?? '0000-01-01', $lte: to ?? '9999-12-31' } : day ?? today;
-  const filter = { business: business._id, serviceDay: dayFilter, ...(status?.length ? { status: { $in: status } } : {}) };
-  const [items, total] = await Promise.all([Token.find(filter).sort({ serviceDay: 1, slotStart: 1, tokenNumber: 1 }).skip((page - 1) * limit).limit(limit).lean(), Token.countDocuments(filter)]);
+  // A token code search looks across every day unless a day or range is given.
+  const dayFilter = from || to ? { $gte: from ?? '0000-01-01', $lte: to ?? '9999-12-31' } : day ?? (code ? undefined : today);
+  const filter = { business: business._id, ...(dayFilter ? { serviceDay: dayFilter } : {}), ...(status?.length ? { status: { $in: status } } : {}), ...(code ? { tokenCode: code } : {}) };
+  const [items, total] = await Promise.all([Token.find(filter).sort({ serviceDay: code ? -1 : 1, slotStart: 1, tokenNumber: 1 }).skip((page - 1) * limit).limit(limit).lean(), Token.countDocuments(filter)]);
   return { items: await views(items, { forBusiness: true }), total, page, limit, day: typeof dayFilter === 'string' ? dayFilter : null, queue: await queueStats(business) };
 }
 /** One row per customer (registered users by account, walk-ins by name), most visits first. */

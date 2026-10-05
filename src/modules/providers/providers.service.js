@@ -1,13 +1,13 @@
 import { Provider, ProviderType, Specialty, Staff, User, Slot, Notification, Token } from '../../models/index.js';
-import { hoursOf, openNow } from '../businesses/hours.js';
-import { DEFAULT_SLOT_MINUTES, todaySummaries } from '../businesses/slots.js';
+import { availabilityNow, hoursOf, openNow } from '../businesses/hours.js';
+import { SLOT_MINUTES, todaySummaries } from '../businesses/slots.js';
 import { WAITING_STATUSES, currentTokenOf, todayOf } from '../queue/queue.logic.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { ensure } from '../../common/errors.js';
 import { transaction } from '../../config/database.js';
 import mongoose from 'mongoose';
 // The only provider shape patients see. Never add select:false fields (certificates, registration, review notes) here.
-export const publicFields = '_id owner type name address location clinicPhotoUrls specialties bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isPaused rating currentToken currentTokenDay';
+export const publicFields = '_id owner type name address location clinicPhotoUrls specialties bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isAvailable isPaused rating currentToken currentTokenDay';
 const publicProjection = Object.fromEntries(publicFields.split(' ').map(key => [key, 1]));
 const geoNear = ({ longitude, latitude }, query, maxDistance) => ({ $geoNear: { near: { type: 'Point', coordinates: [longitude, latitude] }, distanceField: 'distanceMeters', spherical: true, query, ...(maxDistance ? { maxDistance } : {}) } });
 const hasPoint = near => near?.longitude !== undefined && near?.latitude !== undefined;
@@ -25,8 +25,9 @@ export const doctorCodeOf = business => (business.type === 'doctor' && business.
 /**
  * Adds the live, time-dependent fields to public business records (computed here so every client gets the same answer):
  *   hours (the 7 saved days, or the defaults), isOpenNow, currentToken (today's, else null), waitingCount (today's line),
- *   doctorCode (clinics only), slotMinutes and `availability` (today's time slots: lastBooked, nextSlot, nextSlots,
- *   remainingToday, isFull, isClosed; see businesses/slots.js).
+ *   doctorCode (clinics only), slotMinutes (always 10), `availability` (today's time slots: lastBooked, nextSlot,
+ *   nextSlots, remainingToday, isFull, isClosed; see businesses/slots.js) and the effective availability
+ *   isAvailable, availableNow, availableUntil, nextAvailableAt (businesses/hours.availabilityNow).
  */
 export async function withLiveState(items) {
   if (!items.length) return items;
@@ -38,7 +39,7 @@ export async function withLiveState(items) {
   const waiting = new Map(counts.map(row => [`${row._id.business}|${row._id.day}`, row.count]));
   const availability = await todaySummaries(items);
   return items.map(({ currentTokenDay, ...item }) => ({
-    ...item, hours: hoursOf(item), slotMinutes: item.slotMinutes || DEFAULT_SLOT_MINUTES, isOpenNow: openNow(item), currentToken: currentTokenOf({ ...item, currentTokenDay }),
+    ...item, hours: hoursOf(item), slotMinutes: SLOT_MINUTES, isOpenNow: openNow(item), ...availabilityNow(item), currentToken: currentTokenOf({ ...item, currentTokenDay }),
     waitingCount: waiting.get(`${item._id}|${days.get(String(item._id))}`) ?? 0, doctorCode: doctorCodeOf(item), availability: availability.get(String(item._id)),
   }));
 }

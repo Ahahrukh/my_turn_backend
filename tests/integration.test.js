@@ -112,6 +112,7 @@ test('concurrent verification and webhook delivery activate one subscription', a
     request(app).post(`${api}/billing/webhook`).set('Content-Type', 'application/json').set('x-razorpay-signature', signature).send(body),
   ]);
   for (const res of results) assert.equal(res.status, 200, JSON.stringify(res.body));
+  await services.webhooksSettled();
   assert.equal(await models.Subscription.countDocuments({ order: order._id }), 1);
   assert.equal((await request(app).post(`${api}/billing/webhook`).set('Content-Type', 'application/json').set('x-razorpay-signature', signature).send(body + ' ')).status, 400);
 });
@@ -249,7 +250,11 @@ test('catalog lists provider types in brand order with labels and question-free 
   const res = await request(app).get(`${api}/providers/catalog`).set(auth(bob));
   assert.equal(res.status, 200);
   assert.deepEqual(res.body.data.types.map(t => [t.key, t.label, t.sortOrder]), [['doctor', 'Clinic', 1], ['barber', 'Barber', 2], ['salon', 'Salon', 3], ['mobile_service', 'Mobile Service', 4], ['lab', 'Lab', 5]]);
-  for (const type of res.body.data.types) assert.deepEqual(Object.keys(type).sort(), ['_id', 'key', 'label', 'sortOrder']);
+  for (const type of res.body.data.types) assert.deepEqual(Object.keys(type).sort(), ['_id', 'key', 'label', 'recommendation', 'requiredDocuments', 'sortOrder']);
+  const doctor = res.body.data.types.find(t => t.key === 'doctor');
+  assert.equal(doctor.recommendation, 'Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.');
+  assert.deepEqual(doctor.requiredDocuments.map(d => [d.key, d.required]), [['medical_registration', true], ['degree_certificate', true], ['photo_id', true], ['clinic_photo', true], ['clinic_registration', false]]);
+  assert.deepEqual(res.body.data.types.find(t => t.key === 'mobile_service').requiredDocuments.map(d => [d.key, d.required]), [['shop_licence', false], ['photo_id', true], ['shop_photo', true]]);
   const byType = Object.groupBy(res.body.data.specialties, s => s.providerType);
   assert.deepEqual(byType.barber.map(s => s.key).sort(), ['beard_grooming', 'hair_colour', 'haircut']);
   assert.deepEqual(byType.salon.map(s => s.key).sort(), ['hair_styling', 'nail_care', 'skin_care']);

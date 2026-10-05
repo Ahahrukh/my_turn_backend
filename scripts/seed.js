@@ -13,6 +13,11 @@ export async function seed({ email, password } = {}) {
   // Labels and order are brand decisions, so re-running the seed corrects them; `active` stays admin-controlled.
   const providerTypes = [['doctor', 'Clinic'], ['barber', 'Barber'], ['salon', 'Salon'], ['mobile_service', 'Mobile Service'], ['lab', 'Lab']];
   for (const [index, [key, label]] of providerTypes.entries()) await ProviderType.updateOne({ key }, { $set: { label, sortOrder: index + 1 }, $setOnInsert: { key, active: true } }, { upsert: true });
+  // Token advice and onboarding documents per type: filled in where missing, so later admin edits are kept.
+  for (const [key, { recommendation, requiredDocuments }] of Object.entries(TYPE_CONTENT)) {
+    await ProviderType.updateOne({ key, recommendation: { $exists: false } }, { $set: { recommendation } });
+    await ProviderType.updateOne({ key, requiredDocuments: { $exists: false } }, { $set: { requiredDocuments } });
+  }
   const doctorSpecialties = [
     ['cardiology', 'Cardiology', ['What symptoms would you like to discuss with the cardiologist?', 'When did these symptoms begin, and how often do they occur?', 'Do the symptoms change during activity or rest?', 'Have you previously been diagnosed with any heart or blood pressure condition?', 'What medicines, allergies, or relevant family history should the doctor know about?']],
     ['dermatology', 'Dermatology', ['What skin, hair, or nail concern would you like to discuss?', 'When did it begin and how has it changed?', 'Which areas are affected, and is there itching or discomfort?', 'Have you recently used any new skincare products or medicines?', 'What treatments, allergies, or previous skin conditions should the doctor know about?']],
@@ -71,10 +76,41 @@ export async function seed({ email, password } = {}) {
   await backfillPublicIds();
 }
 // Email became optional (mobile OTP accounts), so the old all-documents unique email index is replaced by a partial one.
+// Time slots became a fixed 10 minutes, so older businesses with another slot length are set to 10.
 async function migrateIndexes() {
   const existing = await User.collection.indexes().catch(() => []);
   if (existing.some(index => index.name === 'email_1' && !index.partialFilterExpression)) await User.collection.dropIndex('email_1');
+  await Provider.updateMany({ slotMinutes: { $exists: true, $ne: 10 } }, { $set: { slotMinutes: 10 } });
 }
+// Shared document rows (key = the documentType a business uploads under).
+const PHOTO_ID = { key: 'photo_id', label: 'Government photo ID (Aadhaar, PAN or Passport)', required: true, help: 'A clear photo of the owner\'s ID. All four corners should be visible.' };
+const SHOP_PHOTO = { key: 'shop_photo', label: 'Shop photo', required: true, help: 'A photo of your shop from the outside, with the name board if you have one.' };
+const shopLicence = required => ({ key: 'shop_licence', label: required ? 'Shop & Establishment licence or GST certificate' : 'Shop licence or GST certificate', required, help: 'Either document is fine. Make sure the business name can be read.' });
+const REACH_EARLY = 'Please reach 10 minutes before your slot';
+// ProviderType content from the product spec (2026-10-05): the recommendation copied onto tokens and the onboarding list.
+export const TYPE_CONTENT = {
+  doctor: {
+    recommendation: `${REACH_EARLY} and bring all your previous reports and prescriptions.`,
+    requiredDocuments: [
+      { key: 'medical_registration', label: 'Medical registration certificate (State Medical Council / NMC)', required: true, help: 'Your registration certificate with the registration number.' },
+      { key: 'degree_certificate', label: 'Degree certificate (MBBS, BDS, MD…)', required: true, help: 'Your medical degree certificate.' },
+      PHOTO_ID,
+      { key: 'clinic_photo', label: 'Clinic photo (outside or inside)', required: true, help: 'A photo of your clinic, with the name board if you have one.' },
+      { key: 'clinic_registration', label: 'Clinic registration certificate', required: false, help: 'Optional. Add it if your clinic is registered.' },
+    ],
+  },
+  lab: {
+    recommendation: `${REACH_EARLY}. Follow any fasting instructions and carry your doctor's prescription.`,
+    requiredDocuments: [
+      { key: 'lab_licence', label: 'Lab registration or licence (or NABL certificate)', required: true, help: 'Your lab registration, licence or NABL certificate.' },
+      PHOTO_ID,
+      { key: 'lab_photo', label: 'Lab photo', required: true, help: 'A photo of your lab from the outside, with the name board if you have one.' },
+    ],
+  },
+  salon: { recommendation: `${REACH_EARLY} so you don't lose your turn.`, requiredDocuments: [shopLicence(true), PHOTO_ID, SHOP_PHOTO] },
+  barber: { recommendation: `${REACH_EARLY} so you don't lose your turn.`, requiredDocuments: [shopLicence(true), PHOTO_ID, SHOP_PHOTO] },
+  mobile_service: { recommendation: `${REACH_EARLY} and bring your device, charger and bill if you have them.`, requiredDocuments: [shopLicence(false), PHOTO_ID, SHOP_PHOTO] },
+};
 // Public ids for records created before they existed: users "MT…", businesses "BUS…". Existing ids are never changed.
 async function backfillPublicIds() {
   for (const user of await User.find({ myTurnId: { $exists: false } }).select('_id').lean()) {

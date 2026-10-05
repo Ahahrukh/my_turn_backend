@@ -1,11 +1,11 @@
 // Demo data for local testing: approved providers of every type around a point, with bookable slots.
 // Also fills open slots for EVERY approved provider (next 30 days, 09:00–21:00 IST) and gives
 // every user without one a free annual membership, so the whole booking flow can be tested.
-// Queue demo: every demo business accepts tokens with realistic opening hours. Demo doctors work two sessions every day
-// (10:00–13:00 and 17:00–20:00) in 10-minute automatic slots, and every doctor (plus every third other business) gets
-// offline (walk-in) bookings filling the start of today's sessions, so the sequential-slot rule is visible: with
-// 10:00–11:10 taken, customers see "Last appointment 11:00–11:10 · Next 11:10". Tokens whose slot has passed are
-// completed, the one in its slot now is being served, the rest wait.
+// Queue demo: every demo business is approved, switched on (isAvailable) and accepts tokens with realistic opening
+// hours, in 10-minute automatic slots (the only slot length). Demo doctors work two sessions every day (10:00–13:00 and
+// 17:00–20:00), and every doctor (plus every third other business) gets offline (walk-in) bookings filling the start
+// of today's sessions: with 10:00–11:10 taken, customers see "Next 11:10". Each token gets a TKN###MT code. Tokens
+// whose slot has passed are completed, the one in its slot now is being served, the rest wait.
 // Safe to re-run: providers are matched by owner email, slots only fill gaps, memberships aren't duplicated, hours are
 // only set where none are saved (doctors: where no sessions are saved), and a business's queue is only created when it
 // has no tokens today.
@@ -16,9 +16,9 @@ import { randomBytes } from 'node:crypto';
 import mongoose from 'mongoose';
 import { pathToFileURL } from 'node:url';
 import { connectDatabase } from '../src/config/database.js';
-import { User, Provider, Slot, Plan, PaymentOrder, Subscription, Token } from '../src/models/index.js';
+import { User, Provider, ProviderType, Slot, Plan, PaymentOrder, Subscription, Token } from '../src/models/index.js';
 import { nextSequence, nextPublicId, prepareTokenCounter } from '../src/common/counters.js';
-import { todayOf } from '../src/modules/queue/queue.logic.js';
+import { pickTokenCode, todayOf } from '../src/modules/queue/queue.logic.js';
 import { sessionsFor } from '../src/modules/businesses/hours.js';
 import { slotMinutesOf } from '../src/modules/businesses/slots.js';
 import { now as clockNow, toTime, zonedDate } from '../src/common/time.js';
@@ -64,10 +64,9 @@ const HOURS = {
   mobile_service: ['10:00', '20:00', '13:30', '14:00', [0]], lab: ['07:00', '20:00', null, null, []],
 };
 const AVG_MINUTES = { doctor: 12, barber: 20, salon: 30, mobile_service: 25, lab: 8 };
-// Doctors: two sessions every day, 10-minute slots.
+// Doctors: two sessions every day.
 const DOCTOR_SESSIONS = [{ start: '10:00', end: '13:00' }, { start: '17:00', end: '20:00' }];
 const doctorHours = () => [0, 1, 2, 3, 4, 5, 6].map(day => ({ day, isClosed: false, open: '10:00', close: '20:00', sessions: DOCTOR_SESSIONS }));
-const SLOT_MINUTES = { doctor: 10, barber: 20, salon: 30, mobile_service: 20, lab: 10 };
 // Offline bookings created at the start of each of today's sessions (session 1, session 2…): 10:00–11:10 for doctors.
 const OFFLINE_FILL = { doctor: [7, 3], default: [5] };
 const hoursFor = type => {
@@ -94,7 +93,7 @@ export async function seedDemo({ lat = 12.922, lng = 77.6487 } = {}) {
     const business = await Provider.findOneAndUpdate(
       { owner: owner._id },
       {
-        $set: { status: 'approved', location: { type: 'Point', coordinates } },
+        $set: { status: 'approved', isAvailable: true, slotMinutes: 10, location: { type: 'Point', coordinates } },
         $setOnInsert: {
           owner: owner._id, type, name, specialties: [specialty], bio, experienceYears,
           consultationFeePaise: fee * 100, timezone: 'Asia/Kolkata', clinicPhotoUrls: [],
@@ -105,7 +104,6 @@ export async function seedDemo({ lat = 12.922, lng = 77.6487 } = {}) {
     );
     await Provider.updateOne({ _id: business._id, hours: { $exists: false } }, { $set: { hours: type === 'doctor' ? doctorHours() : hoursFor(type), avgServiceMinutes: AVG_MINUTES[type], isAcceptingTokens: true, rating: Number((3.8 + ((name.length * 7) % 12) / 10).toFixed(1)) } });
     if (type === 'doctor') await Provider.updateOne({ _id: business._id, 'hours.0.sessions': { $exists: false } }, { $set: { hours: doctorHours() } });
-    await Provider.updateOne({ _id: business._id, slotMinutes: { $exists: false } }, { $set: { slotMinutes: SLOT_MINUTES[type] } });
     await ensureBusinessCode(business);
     demoBusinesses.push(business._id);
   }
@@ -131,6 +129,8 @@ async function seedTodayQueue(businessId, index) {
   const step = slotMinutesOf(business), now = clockNow().getTime();
   const fill = OFFLINE_FILL[business.type] ?? OFFLINE_FILL.default;
   const counterKey = await prepareTokenCounter(businessId, day);
+  const recommendation = (await ProviderType.findOne({ key: business.type }).select('recommendation').lean())?.recommendation;
+  const codes = [];
   let current, n = 0;
   for (const [i, session] of sessions.entries()) {
     for (let k = 0; k < (fill[i] ?? 0) && session.start + (k + 1) * step <= session.end; k++, n++) {
@@ -138,8 +138,10 @@ async function seedTodayQueue(businessId, index) {
       const slotStart = zonedDate(day, minutes, business.timezone || 'Asia/Kolkata'), slotEnd = new Date(slotStart.getTime() + step * 60000);
       const status = slotEnd.getTime() <= now ? 'completed' : slotStart.getTime() <= now ? 'called' : 'waiting';
       const tokenNumber = await nextSequence(counterKey);
+      const tokenCode = pickTokenCode(codes);
+      codes.push(tokenCode);
       const token = await Token.create({
-        business: businessId, customerName: WALK_INS[(n + index) % WALK_INS.length], isWalkIn: true, type: 'queue', serviceDay: day, tokenNumber,
+        business: businessId, customerName: WALK_INS[(n + index) % WALK_INS.length], isWalkIn: true, type: 'queue', serviceDay: day, tokenNumber, tokenCode, recommendation,
         slot: toTime(minutes), slotStart, slotEnd, status, active: status !== 'completed',
         ...(status !== 'waiting' ? { calledAt: slotStart } : {}), ...(status === 'completed' ? { completedAt: slotEnd } : {}),
       });

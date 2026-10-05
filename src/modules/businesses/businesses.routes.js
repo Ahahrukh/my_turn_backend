@@ -3,7 +3,8 @@ import { z } from 'zod';
 import { authenticate } from '../../middleware/auth.js';
 import { validate, params, text, url, address, location, pagination, withNearby, mobile, time, day, flag } from '../../common/http.js';
 import { toMinutes } from '../../common/time.js';
-import { MIN_SLOT_MINUTES, MAX_SLOT_MINUTES } from './slots.js';
+import { SLOT_MINUTES } from './slots.js';
+import { documentBody } from '../uploads/uploads.routes.js';
 import { businessQueueRoutes } from '../queue/queue.routes.js';
 import * as controller from './businesses.controller.js';
 // Seven days (0 = Sunday … 6), each closed or open. An open day is either open–close with an optional break inside the
@@ -25,17 +26,30 @@ const timezone = text(80).refine(v => { try { new Intl.DateTimeFormat('en', { ti
 const fields = {
   type: text(80), name: text(150), ownerName: text(100).optional(), phone: mobile, email: z.email().max(254).transform(v => v.toLowerCase()).optional(),
   address, location, bio: text(2000).optional(), clinicPhotoUrls: z.array(url).max(10).optional(), hours: hours.optional(),
-  avgServiceMinutes: z.number().int().min(1).max(120).optional(), slotMinutes: z.number().int().min(MIN_SLOT_MINUTES).max(MAX_SLOT_MINUTES).optional(), specialties: z.array(text(80)).max(10).optional(), timezone: timezone.optional(),
+  // Slots are always 10 minutes: `slotMinutes` is still accepted from older clients, but only as 10.
+  avgServiceMinutes: z.number().int().min(1).max(120).optional(), slotMinutes: z.literal(SLOT_MINUTES, { error: `Time slots are always ${SLOT_MINUTES} minutes.` }).optional(), specialties: z.array(text(80)).max(10).optional(), timezone: timezone.optional(),
+  // Consultation fee (clinics) or starting price (other types), in paise.
+  consultationFeePaise: z.number().int().min(0).max(10000000).optional(),
 };
 const createBody = z.object(fields).strict();
-const updateBody = z.object({ ...Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v.optional()])), isAcceptingTokens: z.boolean().optional() }).strict().refine(v => Object.keys(v).length > 0, 'Send at least one field');
+const optionalFields = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k, v.optional()]));
+// Onboarding: a draft needs only its type; everything else can be filled in later (PATCH) before submitting.
+const draftBody = z.object({ ...optionalFields, type: fields.type }).strict();
+const updateBody = z.object({ ...optionalFields, isAcceptingTokens: z.boolean().optional() }).strict().refine(v => Object.keys(v).length > 0, 'Send at least one field');
 export const businessRoutes = Router();
 businessRoutes.use(authenticate);
 businessRoutes.post('/', validate(createBody), controller.create);
+businessRoutes.post('/onboarding', validate(draftBody), controller.createDraft);
 businessRoutes.get('/mine', controller.mine);
 businessRoutes.get('/', validate(withNearby(pagination.extend({ type: text(80).optional(), q: text(100).optional(), radiusKm: z.coerce.number().positive().max(200).optional(), openNow: flag.optional() })), 'query'), controller.search);
 businessRoutes.get('/by-code/:code', validate(z.object({ code: z.string().regex(/^(BUS|MTD)\d{6,9}$/i, 'Use a business ID like BUS100001') }), 'params'), validate(withNearby(), 'query'), controller.byCode);
 businessRoutes.get('/:businessId', params('businessId'), validate(withNearby(), 'query'), controller.detail);
 businessRoutes.patch('/:businessId', params('businessId'), validate(updateBody), controller.update);
 businessRoutes.get('/:businessId/slots', params('businessId'), validate(z.object({ date: day.optional(), day: day.optional() }).strict(), 'query'), controller.slots);
+// Onboarding (owner; documents also for admins with providers.review). Works in any status; changes need draft/rejected.
+businessRoutes.get('/:businessId/required-documents', params('businessId'), controller.requiredDocuments);
+businessRoutes.get('/:businessId/documents', params('businessId'), controller.documents);
+businessRoutes.post('/:businessId/documents', params('businessId'), validate(documentBody), controller.attachDocument);
+businessRoutes.delete('/:businessId/documents/:documentId', params('businessId', 'documentId'), controller.removeDocument);
+businessRoutes.post('/:businessId/submit', params('businessId'), controller.submit);
 businessRoutes.use(businessQueueRoutes);

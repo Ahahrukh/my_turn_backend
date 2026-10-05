@@ -1,62 +1,66 @@
-// Automatic time slots with sequential fill. Nothing is stored for empty slots: a day's slots are the business's sessions
-// (opening hours, see hours.js) cut into `slotMinutes` pieces, and which of them can be booked is derived from the tokens
-// that hold a slot. Online (customer) and offline (walk-in) tokens share this one timeline per business per day.
+// Automatic 10-minute time slots. Nothing is stored for empty slots: a day's slots are the business's sessions (opening
+// hours, see hours.js) cut into SLOT_MINUTES pieces, and each slot's status is derived from the tokens that hold one.
+// Online (customer) and offline (walk-in) tokens share this one timeline per business per day.
 //
-// THE RULE (per session): the next bookable slot is the first slot that starts at or after
-//   max(end of the LAST booked slot in that session, now)
-// ("now" rounded up to the next slot boundary). Gaps before the last booking are never offered, so a session fills from
-// the front. A cancelled or no-show token stops holding its slot: if it was the last booking the boundary moves back,
-// otherwise the gap it leaves stays closed (it is before the last booking).
+// THE RULE: every slot of the day is listed with a status:
+//   past   it starts before now (a slot already running counts as past)
+//   taken  a slot-holding token overlaps it (see FREED_STATUSES)
+//   free   anything else: any free slot can be booked, including gaps between bookings
+// The default for "give me the next slot" is the earliest free slot. Cancelled and no-show tokens free their slot.
 import { Token } from '../../models/index.js';
 import { addDays, localNow, now as clockNow, toTime, zonedDate } from '../../common/time.js';
 import { sessionsFor, timezoneOf, APPOINTMENT_DAYS_AHEAD } from './hours.js';
 
-export const DEFAULT_SLOT_MINUTES = 10;
-export const MIN_SLOT_MINUTES = 5, MAX_SLOT_MINUTES = 60;
-/** How many upcoming slots are offered (and listed) at a time, per session and for the day. */
+/** Every slot is 10 minutes, for every business (Provider.slotMinutes is ignored). */
+export const SLOT_MINUTES = 10;
+/** How many upcoming free slots are listed as `next` (per session and for the day) and on business cards. */
 export const NEXT_SLOT_COUNT = 5;
 /** Token statuses that no longer hold their slot. Every other status (waiting… completed, skipped) keeps it. */
 export const FREED_STATUSES = ['cancelled', 'no_show'];
-export const slotMinutesOf = business => business.slotMinutes || DEFAULT_SLOT_MINUTES;
+export const SLOT_STATUSES = ['free', 'taken', 'past'];
+export const slotMinutesOf = () => SLOT_MINUTES;
 
-const range = (startMinutes, endMinutes, startAt, endAt) => ({ start: toTime(startMinutes), end: toTime(endMinutes), startAt, endAt });
 const bookedRange = (booking, timeZone) => {
   const start = localNow(timeZone, booking.slotStart), end = localNow(timeZone, booking.slotEnd);
   return { start: toTime(start.minutes), end: toTime(end.minutes), startAt: booking.slotStart, endAt: booking.slotEnd };
 };
+const plain = ({ status, ...slot }) => slot;
 
 /**
  * Pure availability for one business-day.
  *   bookings: the day's slot-holding tokens, `{ slotStart: Date, slotEnd: Date }` (see FREED_STATUSES).
  * Returns
  *   { date, slotMinutes, isClosed, isBookable, hasEnded, isFull, remainingToday,
- *     sessions: [{ start, end, startAt, endAt, lastBooked, next, remaining }],      // next = the session's offered slots (≤ 5)
- *     lastBooked,                                                    // last booking of the session `next` starts in
- *     next }                                                         // the day's next 5 bookable slots
- * Every slot is `{ start: "HH:MM", end: "HH:MM", startAt: Date, endAt: Date }` (business-local times).
- * Only today and the next APPOINTMENT_DAYS_AHEAD days are bookable; other dates list their sessions with no slots.
+ *     sessions: [{ start, end, startAt, endAt, slots, lastBooked, next, remaining }],
+ *     lastBooked,                                // last booking of the session `next[0]` is in (else the day's last)
+ *     next }                                     // the day's first NEXT_SLOT_COUNT free slots
+ * `slots` lists every slot of the session as `{ start, end, startAt, endAt, status }`; `next` holds free slots without
+ * `status`. Times are "HH:MM" (business-local) plus the exact instants. Only today and the next APPOINTMENT_DAYS_AHEAD
+ * days are bookable; other dates list their sessions with no slots.
  */
 export function computeAvailability(business, date, bookings, at = clockNow()) {
-  const timeZone = timezoneOf(business), step = slotMinutesOf(business), nowMs = at.getTime();
+  const timeZone = timezoneOf(business), step = SLOT_MINUTES, nowMs = at.getTime();
   const today = localNow(timeZone, at).day;
   const isBookable = date >= today && date <= addDays(today, APPOINTMENT_DAYS_AHEAD);
+  const held = bookings.map(b => [b.slotStart.getTime(), b.slotEnd.getTime()]);
   let overallLast = null, remainingToday = 0, hasEnded = true;
   const sessions = sessionsFor(business, date).map(({ start, end }) => {
     const startMs = zonedDate(date, start, timeZone).getTime(), endMs = startMs + (end - start) * 60000;
     if (endMs > nowMs) hasEnded = false;
-    const held = bookings.filter(b => b.slotStart.getTime() >= startMs && b.slotStart.getTime() < endMs);
-    const last = held.reduce((latest, b) => (!latest || b.slotEnd > latest.slotEnd ? b : latest), null);
+    const inSession = bookings.filter(b => b.slotStart.getTime() >= startMs && b.slotStart.getTime() < endMs);
+    const last = inSession.reduce((latest, b) => (!latest || b.slotEnd > latest.slotEnd ? b : latest), null);
     if (last && (!overallLast || last.slotEnd > overallLast.slotEnd)) overallLast = last;
-    const from = Math.max(last ? last.slotEnd.getTime() : -Infinity, nowMs);
-    const free = [];
+    const slots = [];
     if (isBookable) {
       for (let m = start; m + step <= end; m += step) {
-        const slotMs = startMs + (m - start) * 60000;
-        if (slotMs >= from) free.push(range(m, m + step, new Date(slotMs), new Date(slotMs + step * 60000)));
+        const slotMs = startMs + (m - start) * 60000, slotEndMs = slotMs + step * 60000;
+        const status = slotMs < nowMs ? 'past' : held.some(([from, to]) => from < slotEndMs && to > slotMs) ? 'taken' : 'free';
+        slots.push({ start: toTime(m), end: toTime(m + step), startAt: new Date(slotMs), endAt: new Date(slotEndMs), status });
       }
     }
+    const free = slots.filter(slot => slot.status === 'free');
     remainingToday += free.length;
-    return { start: toTime(start), end: toTime(end), startAt: new Date(startMs), endAt: new Date(endMs), lastBooked: last ? bookedRange(last, timeZone) : null, next: free.slice(0, NEXT_SLOT_COUNT), remaining: free.length };
+    return { start: toTime(start), end: toTime(end), startAt: new Date(startMs), endAt: new Date(endMs), slots, lastBooked: last ? bookedRange(last, timeZone) : null, next: free.slice(0, NEXT_SLOT_COUNT).map(plain), remaining: free.length };
   });
   const next = sessions.flatMap(s => s.next).slice(0, NEXT_SLOT_COUNT);
   const current = next.length ? sessions.find(s => s.next.some(slot => slot.startAt.getTime() === next[0].startAt.getTime())) : null;
@@ -66,9 +70,11 @@ export function computeAvailability(business, date, bookings, at = clockNow()) {
     sessions, lastBooked: current ? current.lastBooked : overallLast ? bookedRange(overallLast, timeZone) : null, next,
   };
 }
-/** The slots a booking may take right now: each session's offered next slots. */
-export const offeredSlots = availability => availability.sessions.flatMap(s => s.next);
-/** Compact form for business lists and cards: "Last appointment 11:00–11:10 · Next 11:10". */
+/** Every slot of the day, in order, with its status. */
+export const allSlots = availability => availability.sessions.flatMap(s => s.slots);
+/** The slots a booking may take right now: every free slot of the day. */
+export const offeredSlots = availability => allSlots(availability).filter(slot => slot.status === 'free').map(plain);
+/** Compact form for business lists and cards: "Next 11:10 · 26 left today". */
 export const summaryOf = a => ({ date: a.date, lastBooked: a.lastBooked, nextSlot: a.next[0] ?? null, nextSlots: a.next, remainingToday: a.remainingToday, isFull: a.isFull, isClosed: a.isClosed });
 
 // ---------- Database reads ----------

@@ -8,3 +8,6 @@ coverage/
 
 *service-account*.json
 firebase-credentials*.json
+
+# Local upload driver (development only)
+/uploads/

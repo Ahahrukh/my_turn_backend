@@ -55,8 +55,10 @@ The code is scoped to the purpose it was requested with: a `signup` code (or one
 **POST `/auth/otp/verify` — public** (Create account step 2)
 
 ```json
-{"mobile":"9876543210","code":"482913","name":"Asha Rawat","age":30,"gender":"female","password":"Asha-pass-2026","email":"asha@example.com","referralCode":"OPTIONAL"}
+{"mobile":"9876543210","code":"482913","name":"Asha Rawat","age":30,"gender":"female","password":"Asha-pass-2026","email":"asha@example.com","referralCode":"OPTIONAL","accountType":"business"}
 ```
+
+`accountType` is the sign-up question "Joining as": `customer` (default) or `business`. It is stored as `user.accountIntent` (`"customer"` | `"business"`, returned in every `user` object). A new `business` account is an ordinary `user` account; the app then opens the business onboarding wizard (section 2.2) and the business only goes live after admin approval. An existing account keeps its intent (one created before this field existed takes the value sent). Any other value is `422 VALIDATION_ERROR`.
 
 With a `signup` code a new number must send `name`, `age`, `sex` (or its alias `gender`; sending both with different values is a 422) **and `password`**; `email` and `referralCode` are optional. The account is created with a bcrypt hash of the password (cost 12), `mobileVerifiedAt`, and `profileCompleted: true` (name + mobile + age + sex is a complete, ready-to-book profile). The response is the session plus `isNewUser: true`.
 
@@ -157,11 +159,15 @@ A **business** is the existing Provider record (same collection and ids; `/provi
 | `specialties` | string[] | optional specialty keys |
 | `experienceYears`, `consultationFeePaise` | number | optional (legacy clinic fields) |
 | `hours` | object[] | always 7 entries, `day` 0 = Sunday … 6. `{day, isClosed, open?, close?, breakStart?, breakEnd?, sessions?}`. The day's working **sessions** are `sessions` (`[{start,end}]`, e.g. 10:00–13:00 and 17:00–20:00) when saved, otherwise open–close split by the break. Businesses that never saved hours get the defaults: Sunday closed, other days 10:00–19:00 with a 14:00–15:00 break |
-| `slotMinutes` | number | length of one automatic time slot (5–60, default 10) |
+| `slotMinutes` | number | always `10` (every slot is 10 minutes; kept for older clients) |
 | `availability` | object | today's time slots (section 2.1): `{ date, lastBooked, nextSlot, nextSlots, remainingToday, isFull, isClosed }` |
 | `avgServiceMinutes` | number | minutes per customer (default 15); used for analytics and the wait of old tokens without a slot |
 | `isAcceptingTokens` | boolean | owner switch; `false` blocks all new bookings |
 | `isPaused` | boolean | queue paused (blocks Join Queue and Call Next) |
+| `isAvailable` | boolean | the owner's "Available / Not available" switch (default `true`) |
+| `availableNow` | boolean | **effective availability**: `isAvailable` AND a session of today is running AND not paused. Booking for today needs it (`409 NOT_AVAILABLE`); show "Not available right now" when `false` |
+| `availableUntil` | string \| null | end of the running session (ISO) when `availableNow`, else `null` |
+| `nextAvailableAt` | string \| null | start of the next session (today or the next 7 days) when the business is switched on, not paused and between/after sessions; `null` when `availableNow` or switched off by hand |
 | `isOpenNow` | boolean | open right now by `hours` (open day, between open and close, not in the break) |
 | `currentToken` | number \| null | token number last called **today**; `null` before the first call of the day |
 | `waitingCount` | number | today's tokens in the line (`arrived`, `waiting`, `confirmed`) |
@@ -178,20 +184,22 @@ A **business** is the existing Provider record (same collection and ids; `/provi
   "address":{"line1":"Rajpur Road","city":"Dehradun","state":"Uttarakhand","postalCode":"248001","country":"India"},
   "location":{"type":"Point","coordinates":[78.03,30.32]},
   "bio":"Optional short description","clinicPhotoUrls":["https://…"],
-  "avgServiceMinutes":10,"slotMinutes":10,
+  "avgServiceMinutes":10,"consultationFeePaise":30000,
   "hours":[{"day":0,"isClosed":true},{"day":1,"isClosed":false,"open":"10:00","close":"19:00","breakStart":"14:00","breakEnd":"15:00"},
            {"day":2,"isClosed":false,"sessions":[{"start":"10:00","end":"13:00"},{"start":"17:00","end":"20:00"}]}, "… one entry for every day 0–6 …"],
   "specialties":["cardiology"],"timezone":"Asia/Kolkata"
 }
 ```
 
-Required: `type, name, phone, address, location`. Optional: `ownerName` (defaults to the account name), `email, bio, clinicPhotoUrls` (≤10 HTTPS URLs), `avgServiceMinutes` (1–120, default 15), `slotMinutes` (integer 5–60, default 10), `hours` (exactly 7 days; omit for the defaults; an open day sends either `open`/`close` with an optional break, or 1–6 `sessions` in order and not overlapping — `open`/`close` are then filled in from the first start and last end), `specialties` (keys of that type), `timezone`. Hours validation messages: `Closing time must be after opening time.`, `The break must start and end within opening hours.`, `Sessions must be in order and must not overlap.`, `Use sessions or a break, not both.`, `A session must end after it starts.`, `Please keep at least one day open.`, `Send each weekday once.`
+Required: `type, name, phone, address, location`. Optional: `ownerName` (defaults to the account name), `email, bio, clinicPhotoUrls` (≤10 HTTPS URLs), `avgServiceMinutes` (1–120, default 15), `consultationFeePaise` (consultation fee for clinics, starting price for other types; integer paise), `slotMinutes` (only `10` is accepted, "Time slots are always 10 minutes."; leave it out), `hours` (exactly 7 days; omit for the defaults; an open day sends either `open`/`close` with an optional break, or 1–6 `sessions` in order and not overlapping — `open`/`close` are then filled in from the first start and last end), `specialties` (keys of that type), `timezone`. Hours validation messages: `Closing time must be after opening time.`, `The break must start and end within opening hours.`, `Sessions must be in order and must not overlap.`, `Use sessions or a break, not both.`, `A session must end after it starts.`, `Please keep at least one day open.`, `Send each weekday once.`
 
-Returns the **owner view**: the public shape plus `status, ownerName, email, reviewedAt, reviewReason?, currentTokenId, createdAt, updatedAt`. With `BUSINESS_AUTO_APPROVE=true` (default) the business is `approved` and live at once (the account gains the `doctor` or `provider` role); with `false` it is `pending` until an admin approves it (`PATCH /admin/providers/:id/review`). Admins can always suspend. Errors: `409 BUSINESS_EXISTS` (one business per account; `details.businessId`), `422 INVALID_TYPE`, `422 INVALID_SPECIALTY`.
+Returns the **owner view**: the public shape plus `status` (`draft | pending | approved | rejected | suspended`), `ownerName, email, reviewedAt, reviewReason?, submittedAt?, currentTokenId, createdAt, updatedAt` and `onboarding` (section 2.2). With `BUSINESS_AUTO_APPROVE=true` (default) the business is `approved` and live at once (the account gains the `doctor` or `provider` role); with `false` it starts as a `draft` that needs its documents and `POST …/submit`, exactly like the onboarding wizard. Admins can always suspend. Errors: `409 BUSINESS_EXISTS` (one business per account; `details: {businessId, status}`), `422 INVALID_TYPE`, `422 INVALID_SPECIALTY`.
 
-**GET `/businesses/mine`**: `{ owned: [owner view], staffMemberships: [{ business: {_id, name, type, businessCode}, permissions: [...] }] }`. Use `owned` for the mode switcher and to restore a stored business mode. Pending/rejected/suspended businesses are listed with their `status`; only `approved` ones can run a queue.
+**GET `/businesses/mine`**: `{ owned: [owner view], staffMemberships: [{ business: {_id, name, type, businessCode}, permissions: [...] }] }`. Use `owned` for the mode switcher, to restore a stored business mode and to resume onboarding (`status`, `onboarding`). Draft/pending/rejected/suspended businesses are listed with their `status`; only `approved` ones can run a queue: every dashboard endpoint (tokens, queue, walk-ins, availability, analytics…) returns `404 PROVIDER_UNAVAILABLE` until then.
 
-**PATCH `/businesses/:businessId`** — owner only (`403 OWNER_REQUIRED`): any subset of the create fields (including `slotMinutes`) plus `isAcceptingTokens`. Returns the owner view. Sending `hours` replaces all 7 days.
+**PATCH `/businesses/:businessId`** — owner only (`403 OWNER_REQUIRED`): any subset of the create fields plus `isAcceptingTokens`. Works in every status except `pending` (`409 UNDER_REVIEW` "We're checking your documents. You can make changes after the review."); this is also the onboarding wizard's "save details" call. A new `type` removes uploaded documents that type does not ask for. Returns the owner view. Sending `hours` replaces all 7 days.
+
+**PATCH `/businesses/:businessId/availability`** — owner or staff with `queue.manage`: `{ "available": false }` → queue stats (section 3.1, with `isAvailable`, `availableNow`, `availableUntil`, `nextAvailableAt`). Switched off: no new online bookings for today (`409 NOT_AVAILABLE`), the customer card shows "Not available"; existing tokens stay, staff keep calling, adding walk-ins and managing tokens; later days stay bookable. It never switches itself back on: after the last session ends `availableNow` is `false` until the next session starts, but `isAvailable` stays as the owner left it.
 
 **GET `/businesses`** — discovery (Home, Search, business list by category):
 
@@ -204,55 +212,159 @@ Returns the **owner view**: the public shape plus `status, ownerName, email, rev
 | `openNow` | `true` keeps businesses open right now |
 | `page`, `limit` | as usual |
 
-Without coordinates results are highest `rating` first, then by name. Only approved businesses of active types are returned. Returns `{items: [public shape], total, page, limit}`.
+Without coordinates results are highest `rating` first, then by name. Only **approved** businesses of active types are returned (drafts, pending, rejected and suspended ones never appear, and their detail, slots and booking are 404). Returns `{items: [public shape], total, page, limit}`.
 
 **GET `/businesses/:businessId`**: public shape of an approved business plus `queue` (the queue stats object below); 404 otherwise. Optional `latitude`/`longitude` add `distanceMeters`.
 
 **GET `/businesses/by-code/:code`**: same as detail, looked up by `BUS100025`, or `MTD100025` for clinics (case-insensitive). 404 `NOT_FOUND` when no approved business has it.
 
-### 2.1 Automatic time slots (sequential fill)
+### 2.1 Automatic time slots (every free 10-minute slot)
 
-Slots are generated automatically from each day's sessions: `slotMinutes`-long pieces from each session start (10:00, 10:10, 10:20… for 10 minutes). Nothing is stored for empty slots and there is no manual slot creation. Online (customer) and offline (walk-in) bookings share **one timeline per business per day**, in the business timezone (default `Asia/Kolkata`).
+Slots are generated automatically from each day's sessions in **10-minute** pieces (10:00, 10:10, 10:20…), for every business. Nothing is stored for empty slots. Online (customer) and offline (walk-in) bookings share **one timeline per business per day**, in the business timezone (default `Asia/Kolkata`).
 
-**The rule (per session):** the next bookable slot is the first slot that starts at or after `max(end of the LAST booked slot in that session, now rounded up to the next slot boundary)`. Gaps before the last booking are never offered. Example: session 10:00–13:00 with offline bookings filling 10:00–11:10 → customers see 11:10–11:20, 11:20–11:30…; the doctor adds an offline person → it takes 11:10–11:20 and the list starts at 11:20. Only the next **5** slots of each session can be booked. Cancelled and no-show tokens stop holding their slot: if one was the last booking the next slot moves back to it; an earlier gap stays closed. Bookable days: today and the next two days.
+**The rule:** every slot of the day is listed with a `status`:
 
-Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO }` (local times plus the exact instants).
+| status | meaning |
+|---|---|
+| `free` | can be booked, **including gaps** between bookings (e.g. 11:50 free between 11:40 and 12:00) |
+| `taken` | a token holds it (any status except `cancelled`/`no_show`, online or offline) |
+| `past` | it starts before now (a slot already running is past) |
 
-**GET `/businesses/:businessId/slots?date=YYYY-MM-DD`** (signed in, like other business reads; `date` defaults to today, `day` is an accepted alias):
+Any free slot can be booked (`slotStart`); without one a booking takes the **earliest free** slot. A cancelled or no-show token frees its slot at once (it becomes a free gap). Bookable days: today and the next two days. Clients hide `past` slots and show `taken` ones disabled.
+
+Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO }` (local times plus the exact instants); slots in `sessions[].slots` add `status`.
+
+**GET `/businesses/:businessId/slots?date=YYYY-MM-DD`** (signed in; `date` defaults to today, `day` is an accepted alias):
 
 ```json
 {"date":"2026-10-05","slotMinutes":10,"isClosed":false,"isBookable":true,"hasEnded":false,"isFull":false,"remainingToday":26,
+ "isAvailable":true,"availableNow":true,"availableUntil":"2026-10-05T07:30:00.000Z","nextAvailableAt":null,"canBook":true,
  "sessions":[
    {"start":"10:00","end":"13:00","startAt":"2026-10-05T04:30:00.000Z","endAt":"2026-10-05T07:30:00.000Z",
-    "lastBooked":{"start":"11:00","end":"11:10","startAt":"2026-10-05T05:30:00.000Z","endAt":"2026-10-05T05:40:00.000Z"},
-    "next":[{"start":"11:10","end":"11:20","startAt":"2026-10-05T05:40:00.000Z","endAt":"2026-10-05T05:50:00.000Z"},"… up to 5"],"remaining":11},
-   {"start":"17:00","end":"20:00","startAt":"…","endAt":"…","lastBooked":null,"next":["17:00 … 17:40"],"remaining":18}],
- "lastBooked":{"start":"11:00","end":"11:10","startAt":"2026-10-05T05:30:00.000Z","endAt":"2026-10-05T05:40:00.000Z"},
- "next":[{"start":"11:10","end":"11:20","startAt":"2026-10-05T05:40:00.000Z","endAt":"2026-10-05T05:50:00.000Z"},
-         {"start":"11:20","end":"11:30","startAt":"…","endAt":"…"},"… 5 in all"],
- "days":[{"day":"2026-10-05","isOpen":true,"slots":["11:10","11:20","11:30","11:40","11:50","17:00","17:10","17:20","17:30","17:40"]}]}
+    "slots":[{"start":"10:00","end":"10:10","startAt":"2026-10-05T04:30:00.000Z","endAt":"2026-10-05T04:40:00.000Z","status":"past"},
+             {"start":"11:10","end":"11:20","startAt":"…","endAt":"…","status":"taken"},
+             {"start":"11:20","end":"11:30","startAt":"…","endAt":"…","status":"free"},"… every slot of the session (18 for 3 hours)"],
+    "lastBooked":{"start":"12:00","end":"12:10","startAt":"…","endAt":"…"},
+    "next":[{"start":"11:20","end":"11:30","startAt":"…","endAt":"…"},"… up to 5 free"],"remaining":8},
+   {"start":"17:00","end":"20:00","startAt":"…","endAt":"…","slots":["… 18 slots …"],"lastBooked":null,"next":["17:00 … 17:40"],"remaining":18}],
+ "lastBooked":{"start":"12:00","end":"12:10","startAt":"…","endAt":"…"},
+ "next":[{"start":"11:20","end":"11:30","startAt":"…","endAt":"…"},"… the day's first 5 free slots"],
+ "days":[{"day":"2026-10-05","isOpen":true,"slots":["11:20","11:30","11:50","12:10","…every free start time…"]}]}
 ```
 
 | field | meaning |
 |---|---|
-| `sessions` | the day's sessions, each with its own `lastBooked`, offered `next` (≤5) and `remaining` |
-| `lastBooked` | the last booking of the session the first next slot is in (the whole day's last booking when nothing is left), or `null` |
-| `next` | the day's next 5 bookable slots (across sessions) |
-| `remainingToday` | bookable slots left on `date` |
+| `sessions[].slots` | every slot of the session with its `status` (empty when the date is not bookable) |
+| `sessions[].next`, `remaining` | the session's first 5 free slots and how many are free |
+| `next` | the day's first 5 free slots (across sessions); `next[0]` is what "take the next slot" gets |
+| `lastBooked` | the latest booking of the session `next[0]` is in (the day's latest when nothing is free), or `null` |
+| `remainingToday` | free slots left on `date` |
 | `isClosed` | no sessions that day (closed weekday) |
-| `isFull` | open, not over, but no slot left |
+| `isFull` | open, not over, but no free slot left |
 | `hasEnded` | every session of the day is over |
-| `isBookable` | `date` is today or one of the next two days (otherwise `next` is empty) |
-| `days` | older clients: without `date`, today and the next two days; each day's bookable start times |
+| `isBookable` | `date` is today or one of the next two days |
+| `isAvailable`, `availableNow`, `availableUntil`, `nextAvailableAt` | the business's effective availability right now (section 2) |
+| `canBook` | a customer can book on `date` right now: accepting tokens, bookable open day with a free slot, and for today `availableNow` |
+| `days` | older clients: without `date`, today and the next two days; each day's free start times |
 
-**`availability` on business list and detail records** (today, one compact object; show "Last appointment 11:00–11:10 · Next 11:10"):
+**`availability` on business list and detail records** (today, one compact object; show "Next 11:20 · 26 left today"):
 
 ```json
 "availability":{"date":"2026-10-05",
-  "lastBooked":{"start":"11:00","end":"11:10","startAt":"…","endAt":"…"},
-  "nextSlot":{"start":"11:10","end":"11:20","startAt":"…","endAt":"…"},
+  "lastBooked":{"start":"12:00","end":"12:10","startAt":"…","endAt":"…"},
+  "nextSlot":{"start":"11:20","end":"11:30","startAt":"…","endAt":"…"},
   "nextSlots":["… the same 5 as next …"],"remainingToday":26,"isFull":false,"isClosed":false}
 ```
+
+### 2.2 Business onboarding (draft → documents → submit → admin review)
+
+```mermaid
+stateDiagram-v2
+  [*] --> draft: POST /businesses/onboarding
+  draft --> pending: POST /businesses/:id/submit (details + required documents)
+  pending --> approved: admin review
+  pending --> rejected: admin review (reason)
+  rejected --> pending: fix (PATCH, documents) + submit
+  rejected --> approved: admin review
+  approved --> suspended: admin review (reason)
+```
+
+Only `approved` businesses are public, bookable and can use the dashboard. Details and documents can be changed while `draft` or `rejected`; `pending` is locked (`409 UNDER_REVIEW`).
+
+**POST `/businesses/onboarding` — 201** (wizard step 1, the business type; any create field from section 2 may be sent too, all optional except `type`):
+
+```json
+{"type":"lab"}
+```
+
+→ owner view with `status: "draft"`. `phone` defaults to the account's mobile and `ownerName` to its name; `location` may be missing until submit. `409 BUSINESS_EXISTS` (`details: {businessId, status}`) when the account already has one: resume it from `GET /businesses/mine`. `422 INVALID_TYPE`.
+
+**`onboarding` on owner views** (also in the admin list):
+
+```json
+"onboarding":{"status":"draft","submittedAt":null,"canEdit":true,"canSubmit":false,
+  "missingDetails":["address","location"],
+  "missingDocuments":[{"key":"lab_photo","label":"Lab photo"}],
+  "requiredDocuments":[{"key":"lab_licence","label":"Lab registration or licence (or NABL certificate)","required":true,"help":"Your lab registration, licence or NABL certificate.","uploaded":true,"fileName":"licence.pdf"},"…"]}
+```
+
+`missingDetails` checks `name, phone, address, location`; `missingDocuments` lists the `required: true` documents not uploaded yet.
+
+**GET `/businesses/:businessId/required-documents`** (owner, or an admin with `providers.review`): `{ businessId, type, typeLabel, ...onboarding }`. The list comes from `ProviderType.requiredDocuments` (seeded; editable at `/admin/provider-types`):
+
+| type | documents (`key`: label; * = required) |
+|---|---|
+| `doctor` | `medical_registration`*: Medical registration certificate (State Medical Council / NMC); `degree_certificate`*: Degree certificate (MBBS, BDS, MD…); `photo_id`*: Government photo ID (Aadhaar, PAN or Passport); `clinic_photo`*: Clinic photo (outside or inside); `clinic_registration`: Clinic registration certificate |
+| `lab` | `lab_licence`*: Lab registration or licence (or NABL certificate); `photo_id`*; `lab_photo`*: Lab photo |
+| `salon`, `barber` | `shop_licence`*: Shop & Establishment licence or GST certificate; `photo_id`*; `shop_photo`*: Shop photo |
+| `mobile_service` | `shop_licence`: Shop licence or GST certificate (optional); `photo_id`*; `shop_photo`* |
+
+**Uploading a document** (three calls; see 2.3 for the storage drivers):
+
+1. **POST `/uploads/presign`** `{ "purpose":"business_document", "documentType":"lab_licence", "contentType":"application/pdf", "sizeBytes":182044, "fileName":"licence.pdf", "businessId":"optional, default your own business" }` →
+   ```json
+   {"driver":"s3","method":"PUT","uploadUrl":"https://bucket.s3.ap-south-1.amazonaws.com/businesses/6ac1…/lab_licence/2f0c…e1.pdf?X-Amz-…","headers":{"Content-Type":"application/pdf"},"expiresIn":300,"key":"businesses/6ac1…/lab_licence/2f0c…e1.pdf","businessId":"6ac1…","maxBytes":10485760}
+   ```
+2. **PUT** the file bytes to `uploadUrl` with exactly `headers` (no `Authorization` header) within `expiresIn` seconds.
+3. **POST `/businesses/:businessId/documents` — 201** `{ "documentType":"lab_licence", "key":"…from step 1…", "fileName":"licence.pdf", "contentType":"application/pdf", "sizeBytes":182044 }` → the document list (below). The server checks the stored object (HeadObject): it must exist with the same size and content type. One file per `documentType`: a new one replaces the old (whose file is deleted).
+
+Rules: content types `image/jpeg`, `image/png`, `image/webp`, `application/pdf`; at most 10 MB; `documentType` must be in the type's list; owner only; `draft`/`rejected` only.
+
+| status | code | message |
+|---|---|---|
+| 422 | `UNSUPPORTED_FILE_TYPE` | Please upload a JPG, PNG, WEBP or PDF file. |
+| 422 | `FILE_TOO_LARGE` | This file is bigger than 10 MB. Please choose a smaller one. |
+| 422 | `INVALID_DOCUMENT_TYPE` | This document is not needed for your type of business. |
+| 422 | `INVALID_UPLOAD_KEY` | This upload does not belong to this document. Please upload the file again. |
+| 422 | `UPLOAD_NOT_FOUND` | We couldn't find the uploaded file. Please upload it again. |
+| 422 | `UPLOAD_MISMATCH` | The uploaded file doesn't match. Please upload it again. |
+| 404 | `BUSINESS_NOT_FOUND` | Create your business first, then add its documents. (presign without a business) |
+| 403 | `OWNER_REQUIRED` | not the owner |
+| 409 | `UNDER_REVIEW` / `INVALID_STATE` | pending (under review) / approved or suspended |
+| 503 | `UPLOADS_UNAVAILABLE` | storage not configured (production without S3) |
+
+**GET `/businesses/:businessId/documents`** (owner, or an admin with `providers.review`; others `403 FORBIDDEN`):
+
+```json
+{"businessId":"6ac1…","status":"draft","items":[
+  {"_id":"6ad0…","documentType":"lab_licence","label":"Lab registration or licence (or NABL certificate)","required":true,
+   "fileName":"licence.pdf","contentType":"application/pdf","sizeBytes":182044,"uploadedAt":"…",
+   "url":"https://…presigned GET, valid 5 minutes…","urlExpiresIn":300}]}
+```
+
+Request the list again for fresh URLs. Show images inline and open PDFs in a new tab.
+
+**DELETE `/businesses/:businessId/documents/:documentId`** (owner; `draft`/`rejected`) → the document list.
+
+**POST `/businesses/:businessId/submit`** (owner) → owner view with `status: "pending"`, `submittedAt`; `reviewReason` is cleared and every reviewer (`providers.review`) gets a `provider_application` notification. Errors: `422 DETAILS_MISSING` "Please fill in your business name, phone, address and location." (`details.missing: ["address", …]`), `422 DOCUMENTS_MISSING` "Please upload: Lab photo." (`details.missing: [{key, label}]`), `409 UNDER_REVIEW` (already pending). An approved business returns its owner view unchanged.
+
+After the review the owner gets a `provider_review` notification (`resourceId` = business id): approved → "Your business is approved" / "{name} is now live. Customers can find you and book tokens."; rejected → "Your business needs changes" / "We could not approve {name}: {reason} Please fix it and submit again." (`reviewReason` on the owner view). Show the pending screen whenever `status` is `pending`.
+
+### 2.3 File storage (`UPLOAD_DRIVER`)
+
+- `s3` (production): private bucket `AWS_S3_BUCKET` in `AWS_REGION` (credentials `AWS_ACCESS_KEY_ID`/`AWS_SECRET_ACCESS_KEY`, or the default AWS chain). Keys: `${AWS_S3_PREFIX}businesses/{businessId}/{documentType}/{uuid}.{jpg|png|webp|pdf}`. Upload and view URLs are presigned for 5 minutes; nothing is public. The bucket needs CORS for `PUT` from the web origin with the `Content-Type` header.
+- `local` (default when AWS is not configured and `NODE_ENV` is not production; refused in production): files under `./uploads` (git-ignored). `uploadUrl` is `…/api/v1/uploads/local/<key>?expires=…&signature=…` (a signed 5-minute PUT, like S3; no Bearer token). View `url`s are `…/api/v1/uploads/local/<key>` and need the **Bearer token** of the owner or a reviewer (`401`/`403` otherwise).
+- Production without S3: uploads are off (`503 UPLOADS_UNAVAILABLE`).
 
 ## 3. Tokens and the live queue
 
@@ -294,18 +406,24 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 
 Calling anyone (Call Next or call) first **completes** whoever is still `called` that day. The line order is by time slot (`slotStart`, then number): `arrived`, `waiting` and `confirmed` tokens; `pending` is never in the line. An arrived customer can be called out of turn with `/tokens/:id/call`. After every queue change each customer in today's line with `TURN_ALERT_AHEAD` (default 3) or fewer people ahead gets one turn notification "It's almost your turn" (once per token). Repeating an action that already happened returns the token unchanged; any other invalid move is `409 INVALID_STATE` with a user-facing message.
 
-**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes = max(estimatedWaitMinutes − 10, 0)`. For someone joining now (queue stats): minutes until `nextSlot`.
+**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes = max(estimatedWaitMinutes − 10, 0)`. For someone joining now (queue stats): minutes until `nextSlot`.
 
 **Token shape**
 
 | field | notes |
 |---|---|
 | `_id`, `business`, `user?`, `createdBy` | `user` is absent for walk-ins |
-| `tokenNumber`, `tokenLabel` | `7`, `"A7"` |
+| `tokenCode` | `"TKN910MT"`: **show this big everywhere a token appears**. `TKN` + 3 random digits + `MT`, unique per business per service day (also on walk-ins); `null` only on tokens made before codes existed |
+| `tokenNumber`, `tokenLabel` | `7`, `"A7"`: the internal booking sequence (kept for ordering and older clients) |
 | `type` | `queue` or `appointment` |
 | `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and its time slot (`"11:20"`, ISO start and end); older tokens may have no slot |
 | `status` | see above |
 | `customerName`, `customerPhone?`, `isWalkIn`, `note?` | name/mobile are snapshots taken at booking |
+| `distanceMeters`, `travelMinutes` | number \| null: road distance and minutes to reach the business from the customer's location (sent with the booking or the refresh, else the profile location); `null` without a location (walk-ins) |
+| `travelSource` | `"google"` (Distance Matrix, driving with live traffic) \| `"estimate"` (straight line × 1.3 at 20 km/h, used without a key or when Google fails or takes over 3 s) \| `null` |
+| `travelComputedAt` | when travel was last computed (ISO) or `null` |
+| `leaveBy` | ISO or `null`: `slotStart − travelMinutes − 10 min` (null without a slot or a travel time). Highlight it within 10 minutes |
+| `recommendation` | string \| null: advice for the business type, copied at booking (e.g. "Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.") |
 | `confirmedAt?, arrivedAt?, calledAt?, completedAt?, skippedAt?, noShowAt?, rescheduledAt?, cancelledAt?, cancelledBy?, cancellationReason?, alertSentAt?, createdAt, updatedAt` | transition times |
 | `isExpired` | still active but its day has passed (never served); show it under history |
 | `businessDetails` | public business shape, or `null` |
@@ -327,22 +445,24 @@ Example (customer view, abbreviated):
 
 ```json
 {"type":"queue","idempotencyKey":"UUID"}
-{"type":"queue","slotStart":"11:20","idempotencyKey":"UUID"}
+{"type":"queue","slotStart":"11:20","idempotencyKey":"UUID","latitude":12.948,"longitude":77.625}
 {"type":"appointment","day":"2026-10-06","slotStart":"2026-10-06T04:30:00Z","note":"Optional, ≤500 characters","idempotencyKey":"UUID"}
 ```
 
-`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token takes a **time slot** (section 2.1): `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) must be one of the currently offered next slots; without it the token takes the first next slot. Token numbers stay sequential in booking order. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`:
+`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token takes a **time slot** (section 2.1): `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) may be **any free slot** of that day, gaps included; without it the token takes the earliest free slot. Booking for **today** needs the business to be available now (`availableNow`, section 2); later days only need an open day. Optional `latitude`/`longitude` (JSON numbers, both or neither) are the customer's current location for the travel time (default: the profile location). Token numbers stay sequential in booking order; every token gets a `tokenCode`. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`, `tokenCode`, travel, `leaveBy` and `recommendation`:
 
 ```json
-{"success":true,"data":{"_id":"…","type":"queue","serviceDay":"2026-10-05","tokenNumber":9,"tokenLabel":"A9","status":"waiting",
-  "slot":"11:20","slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","isWalkIn":false,"…":"…",
+{"success":true,"data":{"_id":"…","type":"queue","serviceDay":"2026-10-05","tokenCode":"TKN910MT","tokenNumber":9,"tokenLabel":"A9","status":"waiting",
+  "slot":"11:20","slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","isWalkIn":false,
+  "distanceMeters":2400,"travelMinutes":12,"travelSource":"google","travelComputedAt":"2026-10-05T04:30:00.000Z","leaveBy":"2026-10-05T05:28:00.000Z",
+  "recommendation":"Please reach 10 minutes before your slot so you don't lose your turn.","…":"…",
   "live":{"currentToken":null,"isPaused":false,"slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","peopleAhead":8,"estimatedWaitMinutes":140,"leaveInMinutes":130,"isYourTurn":false,"isAlmostYourTurn":false}}}
 ```
 
 Slot errors carry the day's fresh availability (the `GET …/slots` object) so the app can re-render the choices at once:
 
 ```json
-{"success":false,"error":{"code":"SLOT_TAKEN","message":"That time slot has just been booked. Please pick the next available slot.","details":{"availability":{"date":"2026-10-05","next":[{"start":"11:30","end":"11:40","startAt":"…","endAt":"…"},"…"],"…":"…"}},"requestId":"…"}}
+{"success":false,"error":{"code":"SLOT_TAKEN","message":"That time slot has just been booked. Please pick another free slot.","details":{"availability":{"date":"2026-10-05","next":[{"start":"11:30","end":"11:40","startAt":"…","endAt":"…"},"…"],"…":"…"}},"requestId":"…"}}
 ```
 
 Two simultaneous bookings never get the same slot: a "take the next slot" booking that loses a race is moved to the following slot automatically; one for a specific `slotStart` gets `SLOT_TAKEN`. Reuse the same `idempotencyKey` on retries: the same request returns the original token (status 201); different inputs with that key → `409 IDEMPOTENCY_MISMATCH`.
@@ -352,18 +472,22 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 | 404 | `BUSINESS_UNAVAILABLE` | not approved / unknown |
 | 409 | `NOT_ACCEPTING_TOKENS` | This business is not accepting tokens right now. |
 | 409 | `QUEUE_PAUSED` | The queue is paused right now. Please try again in a little while. (queue only) |
+| 409 | `NOT_AVAILABLE` | This business is not available right now. Please try again later or book for another day. (booking for today while `availableNow` is false: switched off, between or after today's sessions, or before the first one) |
+| 409 | `TOKEN_CODES_EXHAUSTED` | This business has no token codes left for this day. Please pick another day. (all 1000 codes used that day) |
 | 409 | `BUSINESS_CLOSED` | This business is closed today. / …closed on that date. Please pick another day. (no sessions that day) |
 | 422 | `DAY_REQUIRED` | appointment without `day` (or an ISO `slotStart`) |
 | 422 | `INVALID_DAY` | appointments: today and the next two days only |
-| 409 | `SLOT_TAKEN` | `slotStart` is on the grid and still ahead but already booked or behind the last booking; `details.availability` |
-| 409 | `SLOT_UNAVAILABLE` | `slotStart` is off the grid, past, outside the sessions or not offered yet (beyond the next 5); `details.availability` |
+| 409 | `SLOT_TAKEN` | `slotStart` is already booked (status `taken`); `details.availability` |
+| 409 | `SLOT_UNAVAILABLE` | `slotStart` is off the 10-minute grid, past, outside the sessions or not on a bookable day; `details.availability` |
 | 409 | `NO_SLOTS_LEFT` | no slot left that day (full, or every session is over); `details.availability` |
 | 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (one active token per customer per business per service day) |
 | 403 | `SUBSCRIPTION_REQUIRED` | only when `REQUIRE_SUBSCRIPTION=true` |
 
-**GET `/tokens/mine?page=1&limit=20`**: `{ active: [token], history: {items: [token], total, page, limit} }`. `active` (up to 50, by day then number, each with `live`) feeds the Active/Upcoming tabs (Active = `type: queue` or today; Upcoming = later days); `history` (newest first) holds completed, cancelled, skipped, no-show and expired tokens.
+**GET `/tokens/mine?page=1&limit=20[&latitude=&longitude=]`**: `{ active: [token], history: {items: [token], total, page, limit} }`. `active` (up to 50, by day then slot time, each with `live`) feeds the Active/Upcoming tabs (Active = `type: queue` or today; Upcoming = later days); `history` (newest first) holds completed, cancelled, skipped, no-show and expired tokens.
 
-**GET `/tokens/:tokenId`**: the customer's own token (with `live`), or for the owner/staff (`queue.manage` or `appointments.read`) the business view. Others `403 FORBIDDEN`. Poll every 10–15 s on Live Queue.
+**GET `/tokens/:tokenId[?latitude=&longitude=]`**: the customer's own token (with `live`), or for the owner/staff (`queue.manage` or `appointments.read`) the business view. Others `403 FORBIDDEN`. Poll every 10–15 s on Live Queue.
+
+**Travel refresh** (both endpoints): with `latitude`/`longitude` (aliases `lat`/`lng`; both or neither) the server recomputes the travel fields of the caller's own active tokens whose travel is older than 60 seconds and stores them. Google answers are cached for 5 minutes per (origin rounded to about 100 m, business), so polling from the same place makes no extra Google calls. The business's view never refreshes it.
 
 **POST `/tokens/:tokenId/cancel`**: `{ "reason": "optional" }`. Own token only (`403 FORBIDDEN`); `409 INVALID_STATE` once called ("You are already being served.") or finished. Cancelling frees the day, so the customer may book again (new number).
 
@@ -373,8 +497,9 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 
 ```json
 {"businessId":"6ac1…34","day":"2026-10-04","currentToken":1,"isPaused":false,"isAcceptingTokens":true,"isOpenNow":true,
+ "isAvailable":true,"availableNow":true,"availableUntil":"2026-10-04T07:30:00.000Z","nextAvailableAt":null,
  "avgServiceMinutes":10,"slotMinutes":10,"waitingCount":1,"arrivedCount":0,"issuedToday":2,
- "nowServing":{"tokenNumber":1,"tokenLabel":"A1","slotStart":"2026-10-04T04:30:00.000Z","slotEnd":"2026-10-04T04:40:00.000Z"},
+ "nowServing":{"tokenNumber":1,"tokenLabel":"A1","tokenCode":"TKN042MT","slotStart":"2026-10-04T04:30:00.000Z","slotEnd":"2026-10-04T04:40:00.000Z"},
  "lastBooked":{"start":"10:10","end":"10:20","startAt":"…","endAt":"…"},"nextSlot":{"start":"10:20","end":"10:30","startAt":"…","endAt":"…"},"remainingToday":32,
  "estimatedWaitMinutes":20,"updatedAt":"2026-10-03T18:44:01.630Z"}
 ```
@@ -385,7 +510,7 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 
 Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 PROVIDER_UNAVAILABLE`.
 
-**GET `/businesses/:businessId/tokens`**: query `day` (default today) or a `from`/`to` day range, `status` (one status or a comma list, e.g. `waiting,arrived`), `page`, `limit` (≤500, default 200). Sorted by day, then slot time, then number. Returns `{ items: [token, business view], total, page, limit, day, queue }` (`day` is `null` for ranges; `queue` = queue stats). Drives Manage Queue (today, active statuses), Biz Appointments (Today / Upcoming = `from` tomorrow / Past = `to` yesterday) and history.
+**GET `/businesses/:businessId/tokens`**: query `day` (default today) or a `from`/`to` day range, `status` (one status or a comma list, e.g. `waiting,arrived`), `code` (a token code like `TKN910MT`, case-insensitive; searches every day unless `day`/`from`/`to` is given; `422` for another format), `page`, `limit` (≤500, default 200). Sorted by day, then slot time, then number. Returns `{ items: [token, business view], total, page, limit, day, queue }` (`day` is `null` for ranges; `queue` = queue stats). Drives Manage Queue (today, active statuses), Biz Appointments (Today / Upcoming = `from` tomorrow / Past = `to` yesterday) and history.
 
 **POST `/businesses/:businessId/queue/next`** — Call Next: `{ completed: token|null, called: token|null, queue }`. Completes whoever is being served, then calls the first in line and sets `currentToken`. When nobody is waiting but someone was being served, that customer is completed and `called` is `null`. Errors: `409 QUEUE_PAUSED`, `409 QUEUE_EMPTY` ("Nobody is waiting in the queue right now.").
 
@@ -397,11 +522,11 @@ Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 P
 {"customerName":"Ravi Kumar","mobile":"optional mobile (alias customerPhone)","slotStart":"optional HH:MM or ISO","day":"optional YYYY-MM-DD","note":"optional","idempotencyKey":"optional UUID"}
 ```
 
-→ token (business view, `isWalkIn: true`, `slot`/`slotStart`/`slotEnd`). It shares the online timeline: without `slotStart` it takes the next slot (e.g. 11:10, and customers then see 11:20 first); a `slotStart` must be one of the offered next slots (`409 SLOT_TAKEN` / `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` with `details.availability`, as for customers). Today by default → `waiting`, `type: queue`; another bookable `day` (today + 2) → `confirmed`, `type: appointment` (`422 INVALID_DAY`, `409 BUSINESS_CLOSED`). Allowed while paused.
+→ token (business view, `isWalkIn: true`, `tokenCode`, `slot`/`slotStart`/`slotEnd`, `recommendation`; travel fields `null`). It shares the online timeline: without `slotStart` it takes the earliest free slot; `slotStart` may be any free slot, so an offline patient can go into a gap (`409 SLOT_TAKEN` / `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` with `details.availability`, as for customers). Today by default → `waiting`, `type: queue`; another bookable `day` (today + 2) → `confirmed`, `type: appointment` (`422 INVALID_DAY`, `409 BUSINESS_CLOSED`). Allowed while paused or switched off (`isAvailable: false`).
 
 **POST `/tokens/:tokenId/call`** (Call / Recall), **`/complete`**, **`/skip`**, **`/no-show`**, **`/confirm`**, **`/reject`** — no body; each returns the token (business view). Rules in the transition table.
 
-**POST `/tokens/:tokenId/reschedule`**: `{ "day": "2026-10-06", "slot": "11:30" }` (or `slotStart`; leave both out for the day's first next slot) for `pending`/`confirmed` appointments; same day and slot rules as booking (the token's own slot does not count as booked). Moving to another day gives the token a number from that day's sequence.
+**POST `/tokens/:tokenId/reschedule`**: `{ "day": "2026-10-06", "slot": "11:30" }` (or `slotStart`; leave both out for the day's earliest free slot) for `pending`/`confirmed` appointments; any free slot of the new day (the token's own slot does not count as booked; availability is not required). Moving to another day gives the token a number from that day's sequence and keeps its `tokenCode` unless that day already uses it (then a new one).
 
 **POST `/businesses/:businessId/broadcast`**: `{ "message": "Running 20 minutes late" }` (3–500 characters) → `{ "sent": 2 }`. One `broadcast` notification (title = business name) per registered customer holding an active token today; `resourceId` is their token id.
 
@@ -448,11 +573,45 @@ Omit `couponCode` when absent. Returns `{order,keyId}`. Prices and coupon eligib
 {"orderId":"LOCAL_ORDER_OBJECT_ID","razorpay_payment_id":"pay_...","razorpay_signature":"64_CHARACTER_HEX_SIGNATURE"}
 ```
 
-Returns the subscription after verifying the signature, fetching the payment, and checking captured status/amount/currency/order. An authorized-but-not-captured payment returns 409; activation can subsequently occur through the capture webhook.
+Returns the subscription after verifying the signature, fetching the payment, and checking captured status/amount/currency/order. An authorized-but-not-captured payment returns 409; activation can subsequently occur through the capture webhook (section 4.1).
 
-**POST `/billing/webhook` — Razorpay only**: raw signed JSON body, header `x-razorpay-signature`. Subscribed events: `payment.captured` and `order.paid`. Signature secret is distinct from the API key secret. Other event types and orders belonging to another application are acknowledged without changes. Payment-order state and unique subscription indexes provide duplicate-delivery protection.
+**GET `/billing/orders`**, **GET `/billing/subscriptions`**: paginated own records. Subscription `status=active` alone does not mean coverage is current: check `startAt <= now < endAt`, or use the booking eligibility endpoint. Future renewals are stored as consecutive periods. A fully refunded membership has `status=revoked` with `revokedAt` and `revokedReason: "refunded"`. Orders may carry webhook data: `failedAttempts`, `lastPaymentError {paymentId, code, description, source, step, reason, at}`, `refunds[{refundId, paymentId, amountPaise, currency, at}]` and `refundStatus` (`partial` or `full`, for the payment that paid the order).
 
-**GET `/billing/orders`**, **GET `/billing/subscriptions`**: paginated own records. Subscription `status=active` alone does not mean coverage is current: check `startAt <= now < endAt`, or use the booking eligibility endpoint. Future renewals are stored as consecutive periods.
+### 4.1 Razorpay webhook
+
+**POST `/billing/webhook` — Razorpay only, no bearer token, not rate limited.** URL: `https://api.myturnindia.com/api/v1/billing/webhook`. The web proxy blocks this path, so Razorpay must call the API host directly.
+
+Request: the raw JSON body exactly as Razorpay sent it, with headers `X-Razorpay-Signature` (hex HMAC-SHA256 of the **raw body** with the webhook secret; the route reads the body with `express.raw`, before `express.json`, so it is never re-serialised) and `x-razorpay-event-id` (unique per event).
+
+| Reply | When |
+|---|---|
+| 200 `{"received":true}` | Signature valid and the event is stored (new, or a redelivery of one still `pending`/`failed`). Processing happens **after** the reply |
+| 200 `{"received":true,"duplicate":true}` | That event id was already `processed` or `ignored`: nothing is done again |
+| 400 `INVALID_SIGNATURE` | The signature matches neither `RAZORPAY_WEBHOOK_SECRET` nor `RAZORPAY_WEBHOOK_SECRET_PREVIOUS` (or is missing) |
+| 400 `INVALID_EVENT` | Signed, but not a JSON object with an `event` name |
+| 503 `WEBHOOK_UNAVAILABLE` | `RAZORPAY_WEBHOOK_SECRET` is not set |
+
+Why it replies first: Razorpay expects a 2xx **within 5 seconds**. A non-2xx reply or a timeout is retried with exponential backoff for 24 hours, after which Razorpay **disables the webhook**. So the fast path only verifies, parses and upserts a `WebhookEvent` (keyed by `x-razorpay-event-id`, or `sha256:<body hash>` if the header is missing); it makes no gateway calls. Because a 200 stops Razorpay retrying, our own retry job takes over (below).
+
+Processing (idempotent and order-independent; Razorpay sends duplicates and may deliver events out of order):
+
+| Event | Effect |
+|---|---|
+| `payment.captured`, `order.paid` | Fetch the payment from Razorpay, then the same activation as `/billing/verify` (one subscription per order). Already paid with that payment: no-op. A payment that is already refunded, or an order paid by a different payment, is ignored |
+| `payment.failed` | Counted once per payment id on the order (`failedAttempts`) and kept as `lastPaymentError` (an older failure never replaces a newer one). The order stays `created` so the customer can retry checkout. Ignored once the order is paid |
+| `refund.processed`, `payment.refunded` | The refund is stored once on the order. If the payment that paid the order is now **fully** refunded, its subscription becomes `revoked` and the customer gets a `subscription_revoked` notification ("Membership refunded"). A partial refund is only recorded (`refundStatus: partial`) |
+| `payment.authorized` | Stored only; activation waits for the capture |
+| anything else, or an order that is not in our database | `ignored` (a shared Razorpay account can send events for other apps) |
+
+A processing error marks the event `failed` (`attempts`, `lastError`). `billing.service.retryPendingWebhooks` reprocesses `pending`/`failed` events that are over a minute old and have fewer than 8 attempts, with exponential backoff (1, 2, 4 … 64 minutes). It runs once when the API starts and every minute in `npm run worker:notifications`, so **run that worker in production even without Firebase**. Events are kept 90 days (TTL on `receivedAt`).
+
+**Razorpay Dashboard setup** (Accounts & Settings → Webhooks → Add New Webhook; do it separately in Test and Live mode):
+1. Webhook URL `https://api.myturnindia.com/api/v1/billing/webhook`.
+2. Secret: a long random string (for example `openssl rand -hex 32`), different from the API key secret. Put the same value in the backend's `RAZORPAY_WEBHOOK_SECRET` and restart the API.
+3. Active events: `payment.captured`, `payment.failed`, `order.paid`, `refund.processed`, `payment.refunded` (optional: `payment.authorized`).
+4. Optional alert email for failures. Save, then use Razorpay's test delivery to check for a 200.
+
+**Rotating the secret:** set `RAZORPAY_WEBHOOK_SECRET_PREVIOUS` to the current secret and `RAZORPAY_WEBHOOK_SECRET` to the new one, deploy, then change the secret in the Dashboard. Retries of older events are still signed with the old secret and keep working. Clear `RAZORPAY_WEBHOOK_SECRET_PREVIOUS` after 24 hours (Razorpay's retry window). If the webhook was disabled after repeated failures, fix the cause and re-enable it in the Dashboard.
 
 ## 5. Provider onboarding and discovery (legacy routes)
 
@@ -639,8 +798,9 @@ Answers correspond to question order. The server snapshots the questions/answers
 Seeded admin has `users.read`, `roles.manage`, `providers.review`, `offers.manage`, `catalog.manage`, `reports.read`. All mutations below write audit records transactionally.
 
 - **GET `/admin/users`** — paginated users; `users.read`.
-- **GET `/admin/providers?status=pending`** — private onboarding details; `providers.review`.
-- **PATCH `/admin/providers/:providerId/review`** — `{ "status":"approved", "reason":"Credentials verified" }`; `providers.review`. Allowed transitions: pending → approved/rejected; rejected → approved; approved → suspended; suspended → approved/rejected. Suspension preserves existing appointments but blocks new discovery/operations.
+- **GET `/admin/providers?status=pending&type=lab`** — paginated businesses with private onboarding details; `providers.review`. `status` is `draft | pending | approved | rejected | suspended`. Each item adds `ownerAccount` (`{_id, name, mobile, email, myTurnId, accountIntent}`), `onboarding` (section 2.2) and `documents` (the document list of section 2.2 with 5-minute view `url`s; local driver: API paths that need the admin's Bearer token).
+- **GET `/admin/providers/:providerId`** — one business in the same shape (the review page and document viewer); `providers.review`.
+- **PATCH `/admin/providers/:providerId/review`** — `{ "status":"approved" }` or `{ "status":"rejected", "reason":"The licence photo is blurry." }`; `providers.review`. `reason` (≤500) is required to reject or suspend ("Please give a reason.") and optional to approve. Allowed transitions: pending → approved/rejected; rejected → approved; approved → suspended; suspended → approved/rejected; a `draft` (not submitted) cannot be reviewed (`409 INVALID_STATE`). The owner gets a `provider_review` notification (section 2.2). Suspension preserves existing appointments but blocks new discovery/operations.
 - **GET/POST `/admin/permissions`** — create `{ "key":"custom.read", "description":"Read a future module" }`; `roles.manage`.
 - **GET `/admin/roles`** — `roles.manage`.
 - **PUT `/admin/roles/:key/permissions`** — `{ "permissions":["reports.read"] }`; creates/updates custom role. Keys must already exist in the permission catalog. Protected `admin` role cannot be edited.
@@ -667,10 +827,11 @@ Use `fixed` for paise discounts. Empty `assignedUsers` means public; empty `plan
 **`/admin/provider-types`** (`catalog.manage`)
 
 ```json
-{"key":"salon","label":"Salon","active":true,"sortOrder":3}
+{"key":"salon","label":"Salon","active":true,"sortOrder":3,"recommendation":"Please reach 10 minutes before your slot so you don't lose your turn.",
+ "requiredDocuments":[{"key":"shop_licence","label":"Shop & Establishment licence or GST certificate","required":true,"help":"Either document is fine."},{"key":"photo_id","label":"Government photo ID (Aadhaar, PAN or Passport)","required":true}]}
 ```
 
-`sortOrder` (integer 0–1000, optional) sets the order in the catalog and on the Home category row; new types default to 100. Re-running `npm run seed` resets the five seeded types' `label` and `sortOrder` to the values in section 5 (it never changes `active`).
+`sortOrder` (integer 0–1000, optional) sets the order in the catalog and on the Home category row; new types default to 100. `recommendation` (≤500) is copied onto new tokens; `requiredDocuments` (≤20, unique `key`s `[a-z][a-z0-9_]`) is the onboarding list (section 2.2). Re-running `npm run seed` resets the five seeded types' `label` and `sortOrder` to the values in section 5 (it never changes `active`) and fills `recommendation`/`requiredDocuments` only where they are missing, so admin edits stay. `GET /providers/catalog` returns both fields on each type.
 
 **`/admin/specialties`** (`catalog.manage`)
 
@@ -724,7 +885,7 @@ npm run seed
 npm run worker:notifications
 ```
 
-Run the worker as a separately supervised process/container with the same MongoDB configuration as the API. In a container, mount the credential file at the configured path. The API itself does not need Firebase credentials. Do not expose the service-account file to clients or commit it. Start the worker only when Firebase/device registration is configured.
+Run the worker as a separately supervised process/container with the same MongoDB configuration as the API. In a container, mount the credential file at the configured path. The API itself does not need Firebase credentials. Do not expose the service-account file to clients or commit it. Without Firebase credentials the worker still runs: it also retries Razorpay webhook events (section 4.1), so run it in production either way.
 
 The worker claims jobs atomically, recovers expired two-minute processing leases, retries transient failures with exponential backoff up to five attempts, records successful token hashes, and removes invalid/expired tokens. Jobs without active registered devices are `skipped`; they remain in the inbox but are not retroactively pushed after device registration. `sent` means FCM accepted delivery, not that the user saw it. Terminal `failed` jobs remain inspectable in MongoDB; there is no automatic retry after the attempt limit. Older notifications without queue fields are not automatically pushed.
 

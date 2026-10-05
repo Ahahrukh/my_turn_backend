@@ -1,19 +1,29 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { authenticate } from '../../middleware/auth.js';
-import { validate, params, text, pagination, mobile, day, time, dateTime } from '../../common/http.js';
+import { validate, params, text, pagination, mobile, day, time, dateTime, coordinates } from '../../common/http.js';
 import { TOKEN_STATUSES } from '../../models/index.js';
+import { TOKEN_CODE_PATTERN } from './queue.logic.js';
 import * as controller from './queue.controller.js';
 const statusList = z.string().transform(v => v.split(',').map(s => s.trim()).filter(Boolean)).pipe(z.array(z.enum(TOKEN_STATUSES)).max(TOKEN_STATUSES.length));
 // Business-scoped queue routes, mounted by businessRoutes (already authenticated).
 export const businessQueueRoutes = Router();
 // A time slot is "HH:MM" (business-local, on the token's day) or an ISO date-time; leaving it out takes the next slot.
 const slotStart = z.union([time, dateTime]);
-businessQueueRoutes.post('/:businessId/tokens', params('businessId'), validate(z.object({ type: z.enum(['queue', 'appointment']).default('queue'), day: day.optional(), slotStart: slotStart.optional(), slot: time.optional(), note: text(500).optional(), idempotencyKey: z.uuid() }).strict()), controller.book);
-businessQueueRoutes.get('/:businessId/tokens', params('businessId'), validate(pagination.extend({ limit: z.coerce.number().int().min(1).max(500).default(200), day: day.optional(), from: day.optional(), to: day.optional(), status: statusList.optional() }).strict(), 'query'), controller.listForBusiness);
+const bothOrNeither = { message: 'Send both latitude and longitude, or neither', path: ['latitude'] };
+// The customer's current location (travel time to the business): JSON numbers in a body, strings in a query.
+const bodyPoint = { latitude: z.number().min(-90).max(90).optional(), longitude: z.number().min(-180).max(180).optional() };
+// `lat`/`lng` are accepted as short aliases of `latitude`/`longitude` in token queries.
+const nearQuery = schema => schema.extend({ ...coordinates.partial().shape, lat: coordinates.shape.latitude.optional(), lng: coordinates.shape.longitude.optional() })
+  .transform(({ lat, lng, ...v }) => ({ ...v, latitude: v.latitude ?? lat, longitude: v.longitude ?? lng }))
+  .refine(v => (v.latitude === undefined) === (v.longitude === undefined), bothOrNeither);
+const tokenCode = z.string().trim().toUpperCase().regex(TOKEN_CODE_PATTERN, 'Use a token code like TKN910MT');
+businessQueueRoutes.post('/:businessId/tokens', params('businessId'), validate(z.object({ type: z.enum(['queue', 'appointment']).default('queue'), day: day.optional(), slotStart: slotStart.optional(), slot: time.optional(), note: text(500).optional(), idempotencyKey: z.uuid(), ...bodyPoint }).strict().refine(v => (v.latitude === undefined) === (v.longitude === undefined), bothOrNeither)), controller.book);
+businessQueueRoutes.get('/:businessId/tokens', params('businessId'), validate(pagination.extend({ limit: z.coerce.number().int().min(1).max(500).default(200), day: day.optional(), from: day.optional(), to: day.optional(), status: statusList.optional(), code: tokenCode.optional() }).strict(), 'query'), controller.listForBusiness);
 businessQueueRoutes.get('/:businessId/queue', params('businessId'), controller.queue);
 businessQueueRoutes.post('/:businessId/queue/next', params('businessId'), controller.next);
 businessQueueRoutes.post('/:businessId/queue/pause', params('businessId'), validate(z.object({ paused: z.boolean() }).strict()), controller.pause);
+businessQueueRoutes.patch('/:businessId/availability', params('businessId'), validate(z.object({ available: z.boolean() }).strict()), controller.availability);
 businessQueueRoutes.post('/:businessId/walk-ins', params('businessId'), validate(z.object({ customerName: text(100), customerPhone: mobile.optional(), mobile: mobile.optional(), day: day.optional(), slotStart: slotStart.optional(), note: text(500).optional(), idempotencyKey: z.uuid().optional() }).strict()), controller.walkIn);
 businessQueueRoutes.post('/:businessId/broadcast', params('businessId'), validate(z.object({ message: z.string().trim().min(3).max(500) }).strict()), controller.broadcast);
 businessQueueRoutes.get('/:businessId/customers', params('businessId'), validate(pagination, 'query'), controller.customers);
@@ -21,8 +31,8 @@ businessQueueRoutes.get('/:businessId/analytics', params('businessId'), validate
 // Token routes, mounted under /tokens.
 export const tokenRoutes = Router();
 tokenRoutes.use(authenticate);
-tokenRoutes.get('/mine', validate(pagination, 'query'), controller.mine);
-tokenRoutes.get('/:tokenId', params('tokenId'), controller.detail);
+tokenRoutes.get('/mine', validate(nearQuery(pagination), 'query'), controller.mine);
+tokenRoutes.get('/:tokenId', params('tokenId'), validate(nearQuery(z.object({})), 'query'), controller.detail);
 tokenRoutes.post('/:tokenId/cancel', params('tokenId'), validate(z.object({ reason: text(500).optional() }).strict()), controller.cancel);
 tokenRoutes.post('/:tokenId/arrive', params('tokenId'), controller.arrive);
 tokenRoutes.post('/:tokenId/call', params('tokenId'), controller.call);

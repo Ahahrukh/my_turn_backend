@@ -9,6 +9,21 @@ export const WAITING_STATUSES = ['arrived', 'waiting', 'confirmed'];
 export const LIVE_STATUSES = [...WAITING_STATUSES, 'called'];
 export const TRAVEL_BUFFER_MINUTES = 10;
 export const tokenLabel = number => `A${number}`;
+// Public token codes: "TKN" + 3 digits + "MT" (TKN910MT), random and unique per business per service day.
+export const TOKEN_CODE_PATTERN = /^TKN\d{3}MT$/;
+export const TOKEN_CODE_COUNT = 1000;
+export const tokenCodeOf = n => `TKN${String(n).padStart(3, '0')}MT`;
+/** A random code not in `used`, or null when all 1000 are taken. */
+export function pickTokenCode(used, random = Math.random) {
+  const taken = new Set(used);
+  const free = [];
+  for (let n = 0; n < TOKEN_CODE_COUNT; n++) if (!taken.has(tokenCodeOf(n))) free.push(tokenCodeOf(n));
+  return free.length ? free[Math.floor(random() * free.length)] : null;
+}
+/** What notifications and messages call a token: its code, or "A12" for older tokens without one. */
+export const displayCode = token => token.tokenCode ?? tokenLabel(token.tokenNumber);
+/** When to leave: slotStart − travelMinutes − TRAVEL_BUFFER_MINUTES (null without a slot or a travel time). */
+export const leaveByOf = token => (token.slotStart && token.travelMinutes != null ? new Date(new Date(token.slotStart).getTime() - (token.travelMinutes + TRAVEL_BUFFER_MINUTES) * 60000) : null);
 export const todayOf = business => localNow(timezoneOf(business)).day;
 /** Today's current token for display: only meaningful on the day it was set. */
 export const currentTokenOf = business => (business.currentTokenDay === todayOf(business) ? business.currentToken ?? null : null);

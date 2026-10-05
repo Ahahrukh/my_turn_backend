@@ -50,7 +50,8 @@ test('discovery: search by text and type, nearest first, by code, with hours and
   assert.equal(ok(await get(`/businesses/by-code/${business.businessCode}`, stranger))._id, business._id);
   assert.equal(ok(await get(`/businesses/by-code/${business.doctorCode}`, stranger))._id, business._id);
   const detail = ok(await get(`/businesses/${business._id}`, stranger));
-  assert.deepEqual(Object.keys(detail.queue).sort(), ['arrivedCount', 'avgServiceMinutes', 'businessId', 'currentToken', 'day', 'estimatedWaitMinutes', 'isAcceptingTokens', 'isOpenNow', 'isPaused', 'issuedToday', 'lastBooked', 'nextSlot', 'nowServing', 'remainingToday', 'slotMinutes', 'updatedAt', 'waitingCount']);
+  assert.deepEqual(Object.keys(detail.queue).sort(), ['arrivedCount', 'availableNow', 'availableUntil', 'avgServiceMinutes', 'businessId', 'currentToken', 'day', 'estimatedWaitMinutes', 'isAcceptingTokens', 'isAvailable', 'isOpenNow', 'isPaused', 'issuedToday', 'lastBooked', 'nextAvailableAt', 'nextSlot', 'nowServing', 'remainingToday', 'slotMinutes', 'updatedAt', 'waitingCount']);
+  assert.deepEqual([detail.isAvailable, detail.availableNow, detail.queue.availableNow], [true, true, true]);
   assert.equal(detail.availability.nextSlot.start, '09:00'); assert.equal(detail.availability.lastBooked, null); assert.equal(found.items[0].availability.nextSlots.length, 5);
   // Legacy route still works for the existing web and app.
   assert.equal(ok(await get(`/providers/${business._id}`, stranger))._id, business._id);
@@ -63,6 +64,10 @@ test('parallel bookings get unique sequential token numbers', async () => {
   for (const res of results) assert.equal(res.body.data.slot, `09:${String((res.body.data.tokenNumber - 1) * 10).padStart(2, '0')}`);
   for (const [i, res] of results.entries()) tokens[i] = res.body.data;
   assert.equal(tokens[0].tokenLabel, `A${tokens[0].tokenNumber}`); assert.equal(tokens[0].status, 'waiting');
+  // Every token gets a TKN###MT code, unique for the business and day.
+  assert.ok(Object.values(tokens).every(t => /^TKN\d{3}MT$/.test(t.tokenCode)));
+  assert.equal(new Set(Object.values(tokens).map(t => t.tokenCode)).size, 5);
+  assert.equal(tokens[0].recommendation, 'Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.');
   assert.ok(await notified(customers[0], 'You joined the queue'));
   // Index by token number from here on: tokens[n] belongs to byNumber[n].
   const byNumber = {};
@@ -143,6 +148,11 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
   fails(await post(`/businesses/${business._id}/walk-ins`, stranger, { customerName: 'Ravi' }), 403, 'FORBIDDEN');
   const walkIn = ok(await post(`/businesses/${business._id}/walk-ins`, owner, { customerName: 'Ravi Kumar', customerPhone: '9888888888' }), 201);
   assert.equal(walkIn.tokenNumber, 8); assert.equal(walkIn.slot, '09:50'); assert.equal(walkIn.isWalkIn, true); assert.equal(walkIn.user, undefined); assert.equal(walkIn.customer, null);
+  assert.match(walkIn.tokenCode, /^TKN\d{3}MT$/); assert.equal(walkIn.travelMinutes, null);
+  // Staff find a token by its code (any day unless one is given).
+  const found = ok(await get(`/businesses/${business._id}/tokens?code=${walkIn.tokenCode.toLowerCase()}`, staff));
+  assert.deepEqual(found.items.map(t => t._id), [walkIn._id]);
+  fails(await get(`/businesses/${business._id}/tokens?code=TKN12MT`, owner), 422, 'VALIDATION_ERROR');
   const sent = ok(await post(`/businesses/${business._id}/broadcast`, owner, { message: 'Running 20 minutes late' }));
   assert.equal(sent.sent, 2); // token 4 (being served) and token 7; the walk-in has no account.
   assert.ok(await ctx.models.Notification.exists({ user: tokens[6].user.user._id, type: 'broadcast', message: 'Running 20 minutes late' }));
@@ -161,8 +171,8 @@ test('closed days block Join Queue; appointments are requested, confirmed and re
   assert.equal(slotView.isClosed, true); assert.deepEqual(slotView.next, []);
   const slots = slotView.days;
   assert.equal(slots.length, 3); assert.equal(slots[0].isOpen, false); assert.deepEqual(slots[0].slots, []);
-  // Legacy list: the start times a booking may take now (each session's next five).
-  assert.deepEqual(slots[1].slots, ['09:00', '09:10', '09:20', '09:30', '09:40', '14:00', '14:10', '14:20', '14:30', '14:40']);
+  // Legacy list: every free start time of the day (09:00–13:00 and 14:00–18:00 in 10-minute slots).
+  assert.equal(slots[1].slots.length, 48); assert.deepEqual([slots[1].slots[0], slots[1].slots[23], slots[1].slots[24], slots[1].slots.at(-1)], ['09:00', '12:50', '14:00', '17:50']);
   fails(await book(stranger, { type: 'appointment', day: slots[1].day, slot: '13:00' }), 409, 'SLOT_UNAVAILABLE');
   fails(await book(stranger, { type: 'appointment', day: today, slot: '10:00' }), 409, 'BUSINESS_CLOSED');
   const requested = ok(await book(stranger, { type: 'appointment', day: slots[1].day, slot: '09:00', note: 'Fever' }), 201);
@@ -171,7 +181,7 @@ test('closed days block Join Queue; appointments are requested, confirmed and re
   fails(await post(`/tokens/${requested._id}/arrive`, stranger), 409, 'INVALID_STATE');
   assert.equal(ok(await post(`/tokens/${requested._id}/confirm`, owner)).status, 'confirmed');
   assert.ok(await notified(stranger, 'Appointment confirmed'));
-  fails(await post(`/tokens/${requested._id}/reschedule`, owner, { day: slots[2].day, slot: '11:30' }), 409, 'SLOT_UNAVAILABLE');
+  fails(await post(`/tokens/${requested._id}/reschedule`, owner, { day: slots[2].day, slot: '13:30' }), 409, 'SLOT_UNAVAILABLE'); // the break
   const moved = ok(await post(`/tokens/${requested._id}/reschedule`, owner, { day: slots[2].day, slot: '14:00' }));
   assert.equal(moved.serviceDay, slots[2].day); assert.equal(moved.slot, '14:00'); assert.equal(moved.tokenNumber, 1);
   const rejected = ok(await book(customers[0], { type: 'appointment', day: slots[2].day, slot: '09:00' }), 201);
@@ -217,6 +227,11 @@ test('demo seed fills hours and today\'s queues and is idempotent', { timeout: 1
   assert.equal(await ctx.models.Token.countDocuments(), tokensAfterFirst);
   const demo = await ctx.models.Provider.findOne({ name: 'Dr. Ananya Rao' }).lean();
   assert.equal(demo.hours.length, 7); assert.match(demo.businessCode, /^BUS\d{6}$/); assert.equal(demo.slotMinutes, 10);
+  assert.equal(demo.status, 'approved'); assert.equal(demo.isAvailable, true);
+  assert.equal(await ctx.models.Provider.countDocuments({ owner: { $exists: true }, slotMinutes: { $ne: 10 } }), 0);
+  const demoTokens = await ctx.models.Token.find({ business: demo._id }).lean();
+  assert.ok(demoTokens.length && demoTokens.every(t => /^TKN\d{3}MT$/.test(t.tokenCode) && t.recommendation));
+  assert.equal(new Set(demoTokens.map(t => t.tokenCode)).size, demoTokens.length);
   // Clock is 09:00: offline bookings fill 10:00–11:10 and 17:00–17:30, all still waiting.
   const stats = ok(await get(`/businesses/${demo._id}/queue`, stranger));
   assert.equal(stats.waitingCount, 10); assert.equal(stats.currentToken, null);

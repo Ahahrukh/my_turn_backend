@@ -2,19 +2,27 @@ import { User, Provider, Permission, Role, AuditLog, Notification, Appointment, 
 import { ensure } from '../../common/errors.js';
 import { transaction } from '../../config/database.js';
 import { pageOf } from '../../common/http.js';
+import { documentViews, onboardingState, requiredDocumentsByType } from '../businesses/onboarding.service.js';
 export async function audit(actor, action, resourceId, session, metadata) {
   await AuditLog.create([{ actor: actor._id, action, resourceId: String(resourceId), metadata }], { session });
 }
+// What the owner is told after a review (type `provider_review`, resourceId = the business id).
+const REVIEW_NOTICES = {
+  approved: (b, reason) => ({ title: 'Your business is approved', message: `${b.name || 'Your business'} is now live. Customers can find you and book tokens.${reason ? ` ${reason}` : ''}` }),
+  rejected: (b, reason) => ({ title: 'Your business needs changes', message: `We could not approve ${b.name || 'your business'}: ${reason} Please fix it and submit again.` }),
+  suspended: (b, reason) => ({ title: 'Your business is suspended', message: `${b.name || 'Your business'} is hidden from customers: ${reason}` }),
+};
 export async function reviewProvider(actor, providerId, input) {
   return transaction(async session => {
     const provider = await Provider.findById(providerId).session(session);
     ensure(provider, 404, 'NOT_FOUND', 'Provider not found');
-    const allowed = { pending: ['approved', 'rejected'], rejected: ['approved'], approved: ['suspended'], suspended: ['approved', 'rejected'] };
+    // A draft has not been submitted yet, so there is nothing to review.
+    const allowed = { draft: [], pending: ['approved', 'rejected'], rejected: ['approved'], approved: ['suspended'], suspended: ['approved', 'rejected'] };
     ensure(allowed[provider.status].includes(input.status), 409, 'INVALID_STATE', 'Invalid approval transition');
     provider.status = input.status; provider.reviewReason = input.reason; provider.reviewedBy = actor._id; provider.reviewedAt = new Date(); provider.scheduleVersion += 1;
     await provider.save({ session });
     if (input.status === 'approved') await User.updateOne({ _id: provider.owner }, { $addToSet: { roles: provider.type === 'doctor' ? 'doctor' : 'provider' } }, { session });
-    await Notification.create([{ user: provider.owner, type: 'provider_review', title: `Application ${input.status}`, message: input.reason, resourceId: String(provider._id) }], { session });
+    await Notification.create([{ user: provider.owner, type: 'provider_review', resourceId: String(provider._id), ...REVIEW_NOTICES[input.status](provider, input.reason) }], { session });
     await audit(actor, `provider.${input.status}`, provider._id, session, { reason: input.reason });
     return provider;
   });
@@ -71,7 +79,27 @@ export async function saveResource(actor, model, action, input, resourceId) {
   });
 }
 export const users = query => pageOf(User, {}, query, '-sessionVersion -billingVersion');
-export const providers = query => pageOf(Provider, query.status ? { status: query.status } : {}, query, '+certificateUrls +registrationNumber +reviewReason');
+// Review list and detail: private fields, the owner's account, onboarding progress and the documents with 5-minute
+// view URLs (onboarding.service.documentViews).
+const reviewSelect = '+certificateUrls +registrationNumber +reviewReason +documents';
+async function forReview(items, ctx) {
+  const [docs, owners] = await Promise.all([requiredDocumentsByType(items.map(b => b.type)), User.find({ _id: { $in: items.map(b => b.owner) } }).select('name mobile email myTurnId accountIntent').lean()]);
+  const byId = new Map(owners.map(u => [String(u._id), u]));
+  return Promise.all(items.map(async ({ documents, ...business }) => ({
+    ...business, ownerAccount: byId.get(String(business.owner)) ?? null,
+    onboarding: onboardingState({ ...business, documents }, docs.get(business.type) ?? []),
+    documents: await documentViews({ ...business, documents }, ctx, docs.get(business.type) ?? []),
+  })));
+}
+export async function providers(query, ctx) {
+  const page = await pageOf(Provider, { ...(query.status ? { status: query.status } : {}), ...(query.type ? { type: query.type } : {}) }, query, reviewSelect);
+  return { ...page, items: await forReview(page.items, ctx) };
+}
+export async function provider(providerId, ctx) {
+  const found = await Provider.findById(providerId).select(reviewSelect).lean();
+  ensure(found, 404, 'NOT_FOUND', 'Provider not found');
+  return (await forReview([found], ctx))[0];
+}
 export async function reports({ from, to }) {
   const range = { $gte: from, $lt: to };
   const [usersCreated, providersByStatus, appointmentsByStatus, payments, subscriptionsCreated] = await Promise.all([
