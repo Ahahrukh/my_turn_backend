@@ -420,7 +420,7 @@ Calling anyone (Call Next or call) first **completes** whoever is still `called`
 | `status` | see above |
 | `customerName`, `customerPhone?`, `isWalkIn`, `note?` | name/mobile are snapshots taken at booking |
 | `distanceMeters`, `travelMinutes` | number \| null: road distance and minutes to reach the business from the customer's location (sent with the booking or the refresh, else the profile location); `null` without a location (walk-ins) |
-| `travelSource` | `"google"` (Distance Matrix, driving with live traffic) \| `"estimate"` (straight line × 1.3 at 20 km/h, used without a key or when Google fails or takes over 3 s) \| `null` |
+| `travelSource` | `"google"` (Routes API computeRoutes, driving, TRAFFIC_AWARE live traffic) \| `"estimate"` (straight line × 1.3 at 20 km/h, used without a key or when Google fails or takes over 3 s) \| `null` |
 | `travelComputedAt` | when travel was last computed (ISO) or `null` |
 | `leaveBy` | ISO or `null`: `slotStart − travelMinutes − 10 min` (null without a slot or a travel time). Highlight it within 10 minutes |
 | `recommendation` | string \| null: advice for the business type, copied at booking (e.g. "Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.") |

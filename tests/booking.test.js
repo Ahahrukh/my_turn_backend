@@ -20,15 +20,15 @@ const post = (path, user, body = {}) => request(ctx.app).post(`${api}${path}`).s
 const ok = (res, status = 200) => { assert.equal(res.status, status, JSON.stringify(res.body)); return res.body.data; };
 const fails = (res, status, code) => { assert.equal(res.status, status, JSON.stringify(res.body)); assert.equal(res.body.error.code, code); return res.body.error; };
 const book = (user, body = {}) => post(`/businesses/${salon._id}/tokens`, user, { idempotencyKey: randomUUID(), ...body });
-/** A Distance Matrix stand-in: records calls; `mode` = 'ok' | 'fail' | 'hang' | 'zero'. */
+/** A Routes API (computeRoutes) stand-in: records calls; `mode` = 'ok' | 'fail' | 'hang' | 'zero'. */
 function mockGoogle() {
   const state = { calls: [], mode: 'ok' };
-  state.fetch = async (url, { signal } = {}) => {
-    state.calls.push(String(url));
+  state.fetch = async (url, { signal, headers, body } = {}) => {
+    state.calls.push(String(url)); state.last = { headers, body: body && JSON.parse(body) };
     if (state.mode === 'fail') throw new Error('network down');
     if (state.mode === 'hang') return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)));
-    const element = state.mode === 'zero' ? { status: 'ZERO_RESULTS' } : { status: 'OK', distance: { value: 2400, text: '2.4 km' }, duration: { value: 600 }, duration_in_traffic: { value: 690 } };
-    return { ok: true, json: async () => ({ status: 'OK', rows: [{ elements: [element] }] }) };
+    // Routes API: no route → `{}`; otherwise duration is a "690s" string that already includes live traffic.
+    return { ok: true, json: async () => (state.mode === 'zero' ? {} : { routes: [{ distanceMeters: 2400, duration: '690s' }] }) };
   };
   return state;
 }
@@ -66,8 +66,10 @@ test('travel estimate: straight line × 1.3 at 20 km/h; Google is used with a ke
   const mock = mockGoogle(), travel = createTravel({ key: 'k', fetch: mock.fetch, timeoutMs: 30 });
   const first = await travel.travelFor(HOME, business);
   assert.deepEqual([first.distanceMeters, first.travelMinutes, first.travelSource], [2400, 12, 'google']);
-  const url = new URL(mock.calls[0]);
-  assert.deepEqual(['mode', 'departure_time', 'origins', 'destinations'].map(k => url.searchParams.get(k)), ['driving', 'now', '12.948,77.625', '12.93,77.62']);
+  assert.equal(mock.calls[0], 'https://routes.googleapis.com/directions/v2:computeRoutes');
+  assert.equal(mock.last.headers['X-Goog-Api-Key'], 'k'); assert.equal(mock.last.headers['X-Goog-FieldMask'], 'routes.duration,routes.distanceMeters');
+  assert.deepEqual([mock.last.body.travelMode, mock.last.body.routingPreference], ['DRIVE', 'TRAFFIC_AWARE']);
+  assert.deepEqual([mock.last.body.origin.location.latLng, mock.last.body.destination.location.latLng], [HOME, { latitude: 12.93, longitude: 77.62 }]);
   // About 50 m away rounds to the same place: answered from the cache.
   await travel.travelFor({ latitude: 12.9482, longitude: 77.6251 }, business);
   assert.equal(mock.calls.length, 1);

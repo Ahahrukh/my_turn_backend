@@ -11,6 +11,12 @@ const drivers = {
       logger.info({ mobile, otp: code }, 'OTP (console SMS driver, development only)');
     },
   }),
+  // TEST MODE (no SMS service yet): nothing is sent; requestOtp returns the code in the API response as `testCode`
+  // and the web/app show it in a popup. Anyone can then sign in as any number, so switch to msg91 before real launch.
+  response: () => ({
+    exposesCode: true,
+    async sendOtp(mobile) { logger.warn({ mobile }, 'OTP returned in the API response (SMS_PROVIDER=response, test mode)'); },
+  }),
   // MSG91 Flow API. The DLT-approved template linked in MSG91 must contain ##otp##.
   msg91: () => ({
     async sendOtp(mobile, code) {

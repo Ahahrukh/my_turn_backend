@@ -1,5 +1,6 @@
-// Distance and time to reach a business from the customer's location. Google Distance Matrix (driving, departure now,
-// live traffic) when GOOGLE_MAPS_SERVER_KEY is set; otherwise, or when Google fails or is slow, a straight-line estimate.
+// Distance and time to reach a business from the customer's location. Google Routes API computeRoutes (driving,
+// TRAFFIC_AWARE = live traffic) when GOOGLE_MAPS_SERVER_KEY is set; otherwise, or when Google fails or is slow, a
+// straight-line estimate. (The legacy Distance Matrix API can't be enabled on Google Cloud projects created after March 2025.)
 // Points are `{ latitude, longitude }`. Results: `{ distanceMeters, travelMinutes, travelSource: 'google'|'estimate' }`.
 import { env } from '../../config/env.js';
 import { logger } from '../../common/logger.js';
@@ -9,7 +10,7 @@ const EARTH_RADIUS_M = 6371000;
 /** Estimate: straight-line distance × ROAD_FACTOR, driven at CITY_SPEED_KMH. */
 export const ROAD_FACTOR = 1.3, CITY_SPEED_KMH = 20;
 export const GOOGLE_TIMEOUT_MS = 3000, CACHE_MS = 5 * 60000, CACHE_MAX_ENTRIES = 5000;
-const DISTANCE_MATRIX_URL = 'https://maps.googleapis.com/maps/api/distancematrix/json';
+const ROUTES_URL = 'https://routes.googleapis.com/directions/v2:computeRoutes';
 
 const radians = degrees => degrees * Math.PI / 180;
 export function haversineMeters(a, b) {
@@ -34,15 +35,19 @@ const cacheKey = (origin, businessId) => `${origin.latitude.toFixed(3)},${origin
 export function createTravel({ key = env.GOOGLE_MAPS_SERVER_KEY, fetch = globalThis.fetch, timeoutMs = GOOGLE_TIMEOUT_MS } = {}) {
   const cache = new Map();
   async function google(origin, destination) {
-    const url = new URL(DISTANCE_MATRIX_URL);
-    url.search = new URLSearchParams({ origins: `${origin.latitude},${origin.longitude}`, destinations: `${destination.latitude},${destination.longitude}`, mode: 'driving', departure_time: 'now', units: 'metric', key }).toString();
-    const response = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
-    if (!response.ok) throw new Error(`Distance Matrix HTTP ${response.status}`);
-    const body = await response.json();
-    const element = body?.rows?.[0]?.elements?.[0];
-    if (body?.status !== 'OK' || element?.status !== 'OK') throw new Error(`Distance Matrix status ${body?.status}/${element?.status}`);
-    const seconds = element.duration_in_traffic?.value ?? element.duration?.value;
-    return { distanceMeters: element.distance.value, travelMinutes: Math.max(1, Math.ceil(seconds / 60)), travelSource: 'google' };
+    const waypoint = point => ({ location: { latLng: { latitude: point.latitude, longitude: point.longitude } } });
+    const response = await fetch(ROUTES_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': key, 'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters' },
+      body: JSON.stringify({ origin: waypoint(origin), destination: waypoint(destination), travelMode: 'DRIVE', routingPreference: 'TRAFFIC_AWARE', units: 'METRIC' }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!response.ok) throw new Error(`Routes API HTTP ${response.status}`);
+    const route = (await response.json())?.routes?.[0];
+    // `duration` is a protobuf Duration string such as "742s"; it already includes live traffic with TRAFFIC_AWARE.
+    const seconds = Number.parseFloat(String(route?.duration ?? '').replace(/s$/, ''));
+    if (!route || !Number.isFinite(seconds) || !Number.isFinite(route.distanceMeters)) throw new Error('Routes API returned no route');
+    return { distanceMeters: route.distanceMeters, travelMinutes: Math.max(1, Math.ceil(seconds / 60)), travelSource: 'google' };
   }
   async function travelFor(origin, business) {
     const destination = pointOf(business?.location);

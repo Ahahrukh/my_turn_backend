@@ -111,3 +111,14 @@ test('per-IP limits stop bulk code requests', async () => {
   }
   assert.ok(limited, 'expected a 429');
 });
+test('SMS_PROVIDER=response (test mode) returns the code as testCode and it signs the user in', async () => {
+  const { createSmsGateway } = await import('../src/modules/auth/sms.gateway.js');
+  const { requestOtp } = await import('../src/modules/auth/otp.service.js');
+  const testMode = createSmsGateway('response');
+  const res = await requestOtp({ mobile: '+919811122233', purpose: 'signup' }, testMode);
+  assert.match(res.testCode, /^\d{6}$/); assert.equal(res.isNewUser, true);
+  const verify = await post('/auth/otp/verify', { mobile: '9811122233', code: res.testCode, name: 'Test Mode', age: 30, gender: 'male', password: 'Secret123' });
+  assert.equal(verify.status, 200, JSON.stringify(verify.body)); assert.ok(verify.body.data.accessToken);
+  // Other drivers never expose the code.
+  assert.equal('testCode' in await requestOtp({ mobile: '+919811144455' }, ctx.sms), false);
+});
