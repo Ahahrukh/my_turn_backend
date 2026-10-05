@@ -8,7 +8,7 @@ const schema = z.object({
   MONGODB_URI: z.string().min(1),
   JWT_SECRET: z.string().min(32),
   JWT_ACCESS_MINUTES: z.coerce.number().int().min(1).max(60).default(15),
-  CORS_ORIGINS: z.string().default('https://api.myturnindia.com'),
+  CORS_ORIGINS: z.string().default('*'),
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   // Shared with the web app's server-side proxy: with it, X-Client-IP is trusted as the caller's address for rate limits.
   PROXY_SECRET: z.string().default('').refine(v => !v || v.length >= 32, 'PROXY_SECRET must be at least 32 characters'),
