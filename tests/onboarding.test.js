@@ -30,7 +30,8 @@ async function upload(user, business, documentType, contentType, body) {
 
 before(async () => {
   root = await mkdtemp(join(tmpdir(), 'myturn-uploads-'));
-  ctx = await start({}, async () => {
+  // These tests check the full rules, so documents are required here; the optional default is tested at the end.
+  ctx = await start({ BUSINESS_DOCUMENTS_REQUIRED: 'true' }, async () => {
     const { createLocalStorage } = await import('../src/modules/uploads/storage.js');
     return { storage: createLocalStorage({ root }) };
   });
@@ -219,4 +220,52 @@ test('S3 driver: presigned PUT with the content type, HeadObject verification, p
   const view = await storage.presignGet('businesses/a/photo_id/x.png', { fileName: 'id card.png', contentType: 'image/png' });
   assert.equal(view.expiresIn, 300);
   assert.deepEqual([signed[1][0], signed[1][1].ResponseContentDisposition], ['GetObjectCommand', 'inline; filename="id card.png"']);
+});
+
+test('BUSINESS_DOCUMENTS_REQUIRED=false (the default for now): every document is optional and a business can submit with no uploads', async () => {
+  ctx.env.BUSINESS_DOCUMENTS_REQUIRED = false;
+  try {
+    const clinicOwner = await otpLogin(ctx, '9813300077', 'Clinic Owner', { accountType: 'business' });
+    let clinic = ok(await post('/businesses/onboarding', clinicOwner, { type: 'doctor' }), 201);
+    // The list is still offered (owners can upload), but nothing is required or missing.
+    assert.deepEqual(clinic.onboarding.missingDocuments, []);
+    const listed = ok(await get(`/businesses/${clinic._id}/required-documents`, clinicOwner));
+    assert.ok(listed.requiredDocuments.length >= 4, JSON.stringify(listed.requiredDocuments));
+    assert.ok(listed.requiredDocuments.every(d => d.required === false && d.uploaded === false));
+    assert.deepEqual(listed.missingDocuments, []);
+    // Uploading still works while optional.
+    ok(await presign(clinicOwner, 'photo_id', 'image/png', PNG.length));
+    // Details are still required.
+    fails(await post(`/businesses/${clinic._id}/submit`, clinicOwner), 422, 'DETAILS_MISSING');
+    clinic = ok(await patch(`/businesses/${clinic._id}`, clinicOwner, { ...details, name: 'Optional Docs Clinic' }));
+    assert.equal(clinic.onboarding.canSubmit, true);
+    const submitted = ok(await post(`/businesses/${clinic._id}/submit`, clinicOwner));
+    assert.equal(submitted.status, 'pending');
+    // The admin review shows the documents as optional too.
+    const queue = ok(await get('/admin/providers?status=pending', admin));
+    const item = queue.items.find(b => b._id === clinic._id);
+    assert.deepEqual([item.onboarding.status, item.onboarding.missingDocuments.length, item.documents.length], ['pending', 0, 0]);
+    assert.ok(item.onboarding.requiredDocuments.every(d => d.required === false));
+  } finally { ctx.env.BUSINESS_DOCUMENTS_REQUIRED = true; }
+});
+
+test('upload links use https behind a TLS proxy: PUBLIC_API_URL first, then X-Forwarded-Proto, else the request scheme', async () => {
+  const urlOwner = await otpLogin(ctx, '9813300078', 'Url Owner', { accountType: 'business' });
+  ok(await post('/businesses/onboarding', urlOwner, { type: 'salon' }), 201);
+  const signedUrl = async headers => {
+    const res = await request(ctx.app).post(`${api}/uploads/presign`).set(auth(urlOwner)).set(headers).send({ purpose: 'business_document', documentType: 'photo_id', contentType: 'image/png', sizeBytes: 10, fileName: 'id.png' });
+    return ok(res).uploadUrl;
+  };
+  assert.match(await signedUrl({}), /^http:\/\/127\.0\.0\.1:\d+\/api\/v1\/uploads\/local\//);
+  // nginx terminates TLS and forwards plain http: the link must still be https, or an https page blocks it.
+  assert.match(await signedUrl({ 'X-Forwarded-Proto': 'https', Host: 'api.myturnindia.com' }), /^https:\/\/api\.myturnindia\.com\/api\/v1\/uploads\/local\//);
+  assert.match(await signedUrl({ 'X-Forwarded-Proto': 'https, http' }), /^https:\/\//);
+  assert.match(await signedUrl({ 'X-Forwarded-Proto': 'gopher' }), /^http:\/\//);
+  ctx.env.PUBLIC_API_URL = 'https://api.example.test';
+  try {
+    const url = await signedUrl({ 'X-Forwarded-Proto': 'http' });
+    assert.match(url, /^https:\/\/api\.example\.test\/api\/v1\/uploads\/local\//);
+    // The signature does not cover the scheme or host, so the https link still uploads.
+    ok(await request(ctx.app).put(pathOf(url)).set({ 'Content-Type': 'image/png' }).send(PNG));
+  } finally { delete ctx.env.PUBLIC_API_URL; }
 });

@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { Provider, ProviderType } from '../../models/index.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
+import { env } from '../../config/env.js';
 import { CONTENT_TYPES, MAX_UPLOAD_BYTES, documentKey, parseKey, removeQuietly } from '../uploads/storage.js';
 
 /** Statuses in which the owner may change details and documents. */
@@ -14,11 +15,13 @@ export const REQUIRED_DETAILS = ['name', 'phone', 'address', 'location'];
 export const REVIEWER_PERMISSION = 'providers.review';
 const same = (a, b) => String(a) === String(b);
 
-export const requiredDocumentsFor = async type => (await ProviderType.findOne({ key: type }).select('requiredDocuments').lean())?.requiredDocuments ?? [];
+/** BUSINESS_DOCUMENTS_REQUIRED=false (for now) marks every document optional; the list itself is kept so owners can still upload. */
+const withRequirement = docs => (env.BUSINESS_DOCUMENTS_REQUIRED ? docs : docs.map(doc => ({ ...doc, required: false })));
+export const requiredDocumentsFor = async type => withRequirement((await ProviderType.findOne({ key: type }).select('requiredDocuments').lean())?.requiredDocuments ?? []);
 /** Map of type key → requiredDocuments, for many businesses at once. */
 export async function requiredDocumentsByType(types) {
   const rows = await ProviderType.find({ key: { $in: [...new Set(types)] } }).select('key requiredDocuments').lean();
-  return new Map(rows.map(row => [row.key, row.requiredDocuments ?? []]));
+  return new Map(rows.map(row => [row.key, withRequirement(row.requiredDocuments ?? [])]));
 }
 /**
  * Progress of a business through onboarding (owner views and the admin list):

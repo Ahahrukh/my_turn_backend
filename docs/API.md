@@ -37,10 +37,12 @@ Customers and business owners have a **mobile number + password** account: they 
 The code is scoped to the purpose it was requested with: a `signup` code (or one requested without a purpose) works only on `/auth/otp/verify`, and a `reset` code only on `/auth/password/reset`. Using it on the other endpoint returns `401 OTP_INVALID` without spending an attempt. Each number has one live code; a new request (of any purpose) replaces the previous one. Sends a 6-digit code by SMS and returns
 
 ```json
-{"success":true,"data":{"mobile":"+919876543210","expiresIn":300,"resendIn":30,"isNewUser":true}}
+{"success":true,"data":{"otp":"482913","mobile":"+919876543210","expiresIn":300,"resendIn":30,"isNewUser":true}}
 ```
 
-`isNewUser` is `true` when no account has this number (always `true` for `signup` and `false` for `reset`). The code is never in the response. Rules: the code expires after `expiresIn` seconds (`OTP_TTL_SECONDS`, default 300); a new code for the same number is allowed after `resendIn` seconds (`OTP_RESEND_SECONDS`, 30–60); at most 5 codes per number per hour; per-IP limits apply as well.
+> **Temporary (owner decision, 2026-10-06, commit 269c518):** there is no SMS service yet, so **every** response includes the code as `otp`, whatever `SMS_PROVIDER` is. Anyone can then sign in as any number. **Remove `otp` from `requestOtp` in `src/modules/auth/otp.service.js` before launch** (and switch to `SMS_PROVIDER=msg91`). With `SMS_PROVIDER=response` the response also has `testCode` (the same code), which the web and app show in a "Your code (test mode)" popup.
+
+`isNewUser` is `true` when no account has this number (always `true` for `signup` and `false` for `reset`). Rules: the code expires after `expiresIn` seconds (`OTP_TTL_SECONDS`, default 300); a new code for the same number is allowed after `resendIn` seconds (`OTP_RESEND_SECONDS`, 30–60); at most 5 codes per number per hour; per-IP limits apply as well.
 
 | status | code | when |
 |---|---|---|

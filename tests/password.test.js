@@ -69,7 +69,10 @@ test('reset purpose with an unknown number → 404 ACCOUNT_NOT_FOUND, no code se
 test('sign-up with a "signup" code needs a password; the code survives errors; the account stores a bcrypt hash', async () => {
   const requested = await post('/auth/otp/request', { mobile: '+91 98113 00003', purpose: 'signup' });
   assert.equal(requested.status, 200, JSON.stringify(requested.body));
-  assert.deepEqual(requested.body.data, { mobile: '+919811300003', expiresIn: 300, resendIn: 30, isNewUser: true });
+  // TEMPORARY (owner decision 2026-10-06, commit 269c518): every OTP response includes `otp` until SMS is set up.
+  const { otp, ...requestedData } = requested.body.data;
+  assert.deepEqual(requestedData, { mobile: '+919811300003', expiresIn: 300, resendIn: 30, isNewUser: true });
+  assert.equal(otp, ctx.sent.get('+919811300003'));
   const mobileNumber = '9811300003', code = ctx.sent.get('+919811300003');
   const details = { mobile: mobileNumber, code, name: 'Asha Rawat', age: 30, gender: 'female' };
   const noPassword = await post('/auth/otp/verify', details);

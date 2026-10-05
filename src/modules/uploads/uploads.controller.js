@@ -1,9 +1,15 @@
 import { handle } from '../../common/http.js';
 import { ApiError } from '../../common/errors.js';
 import { MAX_UPLOAD_BYTES } from './storage.js';
+import { env } from '../../config/env.js';
 import * as onboarding from '../businesses/onboarding.service.js';
 /** What upload-aware services need from the request: the storage driver and this API's base URL (local driver links). */
-export const uploadContext = req => ({ storage: req.app.locals.storage, baseUrl: `${req.protocol}://${req.get('host')}/api/v1` });
+// Absolute API base for links we hand to browsers (local-driver upload/view URLs). Behind a TLS-terminating proxy
+// req.protocol is "http" (TRUST_PROXY=0), which an https page would block as mixed content, so prefer PUBLIC_API_URL,
+// then X-Forwarded-Proto. Only the URL's scheme/host change; upload signatures cover key, type and expiry, not the URL.
+const forwardedProto = req => { const value = req.get('x-forwarded-proto')?.split(',')[0].trim().toLowerCase(); return value === 'https' || value === 'http' ? value : null; };
+export const apiBaseUrl = req => `${env.PUBLIC_API_URL ?? `${forwardedProto(req) ?? req.protocol}://${req.get('host')}`}/api/v1`;
+export const uploadContext = req => ({ storage: req.app.locals.storage, baseUrl: apiBaseUrl(req) });
 const keyOf = req => [].concat(req.params.key).join('/');
 export const presign = handle(req => onboarding.presignDocument(req.user, req.input.body, uploadContext(req)));
 /** PUT /uploads/local/<key>?expires&signature (local driver): the signed URL is the authorization, like S3's. */

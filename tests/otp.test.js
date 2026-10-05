@@ -9,13 +9,17 @@ const past = seconds => new Date(Date.now() - seconds * 1000);
 before(async () => { ctx = await start(); }, { timeout: 240000 });
 after(() => stop(ctx?.repl));
 
-test('OTP request normalises the number, never returns the code and enforces the resend cooldown', async () => {
+// TEMPORARY (owner decision 2026-10-06, commit 269c518): no SMS service yet, so every OTP response includes `otp`.
+// Before launch, remove `otp` from requestOtp's return in src/modules/auth/otp.service.js and restore these checks
+// (exact data without `otp`, and "never returns the code").
+test('OTP request normalises the number, returns the code (temporary: no SMS yet) and enforces the resend cooldown', async () => {
   for (const mobile of ['12345', '5876543210', '98765']) assert.equal((await post('/auth/otp/request', { mobile })).status, 422, mobile);
   const res = await post('/auth/otp/request', { mobile: '+91 98765-43210' });
   assert.equal(res.status, 200, JSON.stringify(res.body));
-  assert.deepEqual(res.body.data, { mobile: '+919876543210', expiresIn: 300, resendIn: 30, isNewUser: true });
+  const { otp, ...data } = res.body.data;
+  assert.deepEqual(data, { mobile: '+919876543210', expiresIn: 300, resendIn: 30, isNewUser: true });
   assert.match(ctx.sent.get('+919876543210'), /^\d{6}$/);
-  assert.ok(!JSON.stringify(res.body).includes(ctx.sent.get('+919876543210')));
+  assert.equal(otp, ctx.sent.get('+919876543210')); // TEMPORARY: see the note above
   const stored = await ctx.models.OtpChallenge.findOne({ mobile: '+919876543210' }).select('+codeHash').lean();
   assert.notEqual(stored.codeHash, ctx.sent.get('+919876543210')); assert.equal(stored.codeHash.length, 64);
   const again = await post('/auth/otp/request', { mobile: '09876543210' });

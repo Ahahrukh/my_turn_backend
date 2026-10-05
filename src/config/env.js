@@ -24,6 +24,12 @@ const schema = z.object({
   REQUIRE_SUBSCRIPTION: flag('false'),
   // Businesses created through POST /businesses go live at once (prototype behaviour); admins can still suspend.
   BUSINESS_AUTO_APPROVE: flag('true'),
+  // false (for now): every business document is optional, so an owner can submit without uploading anything (the list is
+  // still shown and uploads still work). true: each type's requiredDocuments[].required applies (seeded per type).
+  BUSINESS_DOCUMENTS_REQUIRED: flag('false'),
+  // The API's public origin as browsers see it, e.g. https://api.myturnindia.com, used for absolute links such as upload
+  // URLs. Without it, X-Forwarded-Proto (from a TLS-terminating proxy) or the request's own scheme and Host are used.
+  PUBLIC_API_URL: z.preprocess(v => (v === '' ? undefined : v), z.url({ protocol: /^https?$/ }).transform(v => v.replace(/\/+$/, '')).optional()),
   // "It's almost your turn" fires once per token when this many people (or fewer) are ahead.
   TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(3),
   // Mobile OTP login. `console` logs codes to the server log (never in production); `msg91` sends real SMS.
@@ -33,11 +39,12 @@ const schema = z.object({
   MSG91_SENDER_ID: z.string().default(''),
   OTP_TTL_SECONDS: z.coerce.number().int().min(60).max(900).default(300),
   OTP_RESEND_SECONDS: z.coerce.number().int().min(30).max(60).default(30),
-  // Travel time to the business (Google Distance Matrix, driving with live traffic). Empty: a straight-line estimate.
+  // Travel time to the business (Google Routes API computeRoutes, driving with live traffic). Empty: a straight-line estimate.
   GOOGLE_MAPS_SERVER_KEY: z.string().default(''),
   // Business documents. `s3` (private bucket, presigned URLs) or `local` (files under ./uploads, development and tests
   // only). Unset: `s3` when AWS_S3_BUCKET is set, otherwise `local` outside production (uploads are off in production).
-  UPLOAD_DRIVER: z.enum(['s3', 'local']).optional(),
+  // Empty (as shipped in .env.example) means unset, not an invalid value that stops the server from starting.
+  UPLOAD_DRIVER: z.preprocess(v => (v === '' ? undefined : v), z.enum(['s3', 'local']).optional()),
   AWS_REGION: z.string().default(''),
   AWS_S3_BUCKET: z.string().default(''),
   // Optional: without them the AWS SDK's default credential chain (for example an instance role) is used.
