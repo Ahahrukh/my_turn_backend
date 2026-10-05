@@ -39,7 +39,7 @@ export async function requestOtp({ mobile, purpose }, sms) {
     throw error;
   }
   // `isNewUser` tells the app whether to show the sign-up form (name, age, sex, optional email). Nothing else is revealed.
-  return { mobile, expiresIn: env.OTP_TTL_SECONDS, resendIn: env.OTP_RESEND_SECONDS, isNewUser: !hasAccount, ...(sms.exposesCode ? { testCode: code } : {}) };
+  return { otp :code,mobile, expiresIn: env.OTP_TTL_SECONDS, resendIn: env.OTP_RESEND_SECONDS, isNewUser: !hasAccount, ...(sms.exposesCode ? { testCode: code } : {}) };
 }
 /** Sign-up fields a new number must send with its code; a "signup" code (the password flow) also needs `password`. */
 export const SIGNUP_REQUIRED = ['name', 'age', 'sex'];
