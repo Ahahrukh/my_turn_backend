@@ -1,4 +1,5 @@
 import { User, Provider, Permission, Role, AuditLog, Notification, Appointment, PaymentOrder, Subscription, ProviderType, Plan } from '../../models/index.js';
+import { isStaffRole } from '../../common/roles.js';
 import { ensure } from '../../common/errors.js';
 import { transaction } from '../../config/database.js';
 import { pageOf } from '../../common/http.js';
@@ -55,6 +56,7 @@ export async function addAdmin(actor, { userId }) {
 }
 export async function setRolePermissions(actor, key, { permissions }) {
   ensure(key !== 'admin', 403, 'SYSTEM_ROLE', 'The bootstrap admin role is protected');
+  ensure(isStaffRole(key) || !permissions.length, 422, 'ROLE_NOT_ASSIGNABLE', 'Customer and business roles (user, doctor, provider) cannot have admin permissions. Create a staff role instead.');
   ensure(await Permission.countDocuments({ key: { $in: permissions } }) === permissions.length, 422, 'INVALID_PERMISSION', 'Permissions must exist and be unique');
   return transaction(async session => {
     const role = await Role.findOneAndUpdate({ key }, { $set: { permissions }, $setOnInsert: { system: false } }, { upsert: true, returnDocument: 'after', session });

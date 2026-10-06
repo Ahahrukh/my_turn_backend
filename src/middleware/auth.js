@@ -2,6 +2,7 @@ import jwt from 'jsonwebtoken';
 import { env } from '../config/env.js';
 import { User, Role } from '../models/index.js';
 import { ApiError, ensure } from '../common/errors.js';
+import { grantedPermissions } from '../common/roles.js';
 export async function authenticate(req, _res, next) {
   const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
   ensure(token, 401, 'UNAUTHENTICATED', 'Bearer access token required');
@@ -13,7 +14,7 @@ export async function authenticate(req, _res, next) {
   ensure(user?.active && payload.version === user.sessionVersion, 401, 'INVALID_TOKEN', 'Session is no longer active');
   req.user = user;
   const roles = await Role.find({ key: { $in: user.roles } }).lean();
-  req.permissions = new Set(roles.flatMap(role => role.permissions));
+  req.permissions = grantedPermissions(roles); // customer/business roles never grant admin permissions
   next();
 }
 export const permit = permission => (req, _res, next) => {

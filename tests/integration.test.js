@@ -253,8 +253,9 @@ test('catalog lists provider types in brand order with labels and question-free 
   for (const type of res.body.data.types) assert.deepEqual(Object.keys(type).sort(), ['_id', 'key', 'label', 'recommendation', 'requiredDocuments', 'sortOrder']);
   const doctor = res.body.data.types.find(t => t.key === 'doctor');
   assert.equal(doctor.recommendation, 'Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.');
-  assert.deepEqual(doctor.requiredDocuments.map(d => [d.key, d.required]), [['medical_registration', true], ['degree_certificate', true], ['photo_id', true], ['clinic_photo', true], ['clinic_registration', false]]);
-  assert.deepEqual(res.body.data.types.find(t => t.key === 'mobile_service').requiredDocuments.map(d => [d.key, d.required]), [['shop_licence', false], ['photo_id', true], ['shop_photo', true]]);
+  // BUSINESS_DOCUMENTS_REQUIRED=false (the default for now): the catalog lists the documents, all optional.
+  assert.deepEqual(doctor.requiredDocuments.map(d => [d.key, d.required]), [['medical_registration', false], ['degree_certificate', false], ['photo_id', false], ['clinic_photo', false], ['clinic_registration', false]]);
+  assert.deepEqual(res.body.data.types.find(t => t.key === 'mobile_service').requiredDocuments.map(d => [d.key, d.required]), [['shop_licence', false], ['photo_id', false], ['shop_photo', false]]);
   const byType = Object.groupBy(res.body.data.specialties, s => s.providerType);
   assert.deepEqual(byType.barber.map(s => s.key).sort(), ['beard_grooming', 'hair_colour', 'haircut']);
   assert.deepEqual(byType.salon.map(s => s.key).sort(), ['hair_styling', 'nail_care', 'skin_care']);

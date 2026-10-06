@@ -31,7 +31,7 @@ async function upload(user, business, documentType, contentType, body) {
 before(async () => {
   root = await mkdtemp(join(tmpdir(), 'myturn-uploads-'));
   // These tests check the full rules, so documents are required here; the optional default is tested at the end.
-  ctx = await start({ BUSINESS_DOCUMENTS_REQUIRED: 'true' }, async () => {
+  ctx = await start({ BUSINESS_DOCUMENTS_REQUIRED: 'true', PUBLIC_API_URL: '' }, async () => {
     const { createLocalStorage } = await import('../src/modules/uploads/storage.js');
     return { storage: createLocalStorage({ root }) };
   });
@@ -143,14 +143,17 @@ test('documents can be replaced and removed while the business is a draft', asyn
   assert.equal(required.canSubmit, true); assert.ok(required.requiredDocuments.every(d => d.uploaded));
 });
 
-test('submit → pending (reviewers notified, editing locked) → admin sees documents → reject with a reason', async () => {
+test('submit → pending (reviewers notified, details locked, documents can still be added) → admin sees documents → reject with a reason', async () => {
   const pending = ok(await post(`/businesses/${lab._id}/submit`, owner));
   assert.equal(pending.status, 'pending'); assert.equal(pending.submittedAt, '2026-10-05T06:30:00.000Z');
   assert.ok(await ctx.models.Notification.exists({ user: admin.user._id, type: 'provider_application', resourceId: lab._id }));
   fails(await patch(`/businesses/${lab._id}`, owner, { bio: 'changed' }), 409, 'UNDER_REVIEW');
-  fails(await presign(owner, 'photo_id', 'image/png', 10), 409, 'UNDER_REVIEW');
+  // Documents can still be added or replaced after submitting (reviewers are told); a required one can't be removed.
+  assert.equal(ok(await get('/businesses/mine', owner)).owned[0].onboarding.canEditDocuments, true);
+  await upload(owner, lab, 'photo_id', 'image/png', PNG);
+  assert.ok(await ctx.models.Notification.exists({ user: admin.user._id, title: 'Document added', resourceId: lab._id }));
   const doc = ok(await get(`/businesses/${lab._id}/documents`, owner)).items[0];
-  fails(await del(`/businesses/${lab._id}/documents/${doc._id}`, owner), 409, 'UNDER_REVIEW');
+  fails(await del(`/businesses/${lab._id}/documents/${doc._id}`, owner), 409, 'DOCUMENT_REQUIRED');
   assert.equal(ok(await get('/businesses?q=clear%20path', customer)).total, 0);
   // Admin review list and detail.
   fails(await get('/admin/providers?status=pending', owner), 403, 'FORBIDDEN');
@@ -186,8 +189,8 @@ test('a rejected business is fixed and resubmitted, then approved: it goes live 
   assert.equal(token.recommendation, "Please reach 10 minutes before your slot. Follow any fasting instructions and carry your doctor's prescription.");
   assert.equal(ok(await get(`/businesses/${lab._id}/tokens`, owner)).items.length, 1);
   assert.equal(ok(await patch(`/businesses/${lab._id}/availability`, owner, { available: false })).isAvailable, false);
-  // Approved: the onboarding endpoints no longer change documents; submit is a no-op.
-  fails(await presign(owner, 'photo_id', 'image/png', 10), 409, 'INVALID_STATE');
+  // Approved: documents can still be added (e.g. a renewed licence; reviewers are told); submit is a no-op.
+  ok(await presign(owner, 'photo_id', 'image/png', 10));
   assert.equal(ok(await post(`/businesses/${lab._id}/submit`, owner)).status, 'approved');
 });
 

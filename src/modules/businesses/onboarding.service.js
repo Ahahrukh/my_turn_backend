@@ -6,17 +6,21 @@ import { Provider, ProviderType } from '../../models/index.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
 import { env } from '../../config/env.js';
+import { notifyReviewers } from '../notifications/notifications.service.js';
 import { CONTENT_TYPES, MAX_UPLOAD_BYTES, documentKey, parseKey, removeQuietly } from '../uploads/storage.js';
 
 /** Statuses in which the owner may change details and documents. */
 export const EDITABLE_STATUSES = ['draft', 'rejected'];
+/** Documents can be added or replaced in these statuses (also after submitting and once approved); removed only while
+ * editable, or later if the document isn't required. Reviewers are told when a submitted business adds one. */
+export const DOCUMENT_STATUSES = ['draft', 'rejected', 'pending', 'approved'];
 /** Details a business needs before it can be submitted. */
 export const REQUIRED_DETAILS = ['name', 'phone', 'address', 'location'];
 export const REVIEWER_PERMISSION = 'providers.review';
 const same = (a, b) => String(a) === String(b);
 
 /** BUSINESS_DOCUMENTS_REQUIRED=false (for now) marks every document optional; the list itself is kept so owners can still upload. */
-const withRequirement = docs => (env.BUSINESS_DOCUMENTS_REQUIRED ? docs : docs.map(doc => ({ ...doc, required: false })));
+export const withRequirement = docs => (env.BUSINESS_DOCUMENTS_REQUIRED ? docs : docs.map(doc => ({ ...doc, required: false })));
 export const requiredDocumentsFor = async type => withRequirement((await ProviderType.findOne({ key: type }).select('requiredDocuments').lean())?.requiredDocuments ?? []);
 /** Map of type key → requiredDocuments, for many businesses at once. */
 export async function requiredDocumentsByType(types) {
@@ -25,7 +29,7 @@ export async function requiredDocumentsByType(types) {
 }
 /**
  * Progress of a business through onboarding (owner views and the admin list):
- *   { status, submittedAt, canEdit, canSubmit, missingDetails: [field], missingDocuments: [{key, label}],
+ *   { status, submittedAt, canEdit, canSubmit, canEditDocuments, missingDetails: [field], missingDocuments: [{key, label}],
  *     requiredDocuments: [{key, label, required, help, uploaded, fileName}] }
  */
 export function onboardingState(business, requiredDocuments) {
@@ -35,6 +39,7 @@ export function onboardingState(business, requiredDocuments) {
   const canEdit = EDITABLE_STATUSES.includes(business.status);
   return {
     status: business.status, submittedAt: business.submittedAt ?? null, canEdit, canSubmit: canEdit && !missingDetails.length && !missingDocuments.length,
+    canEditDocuments: DOCUMENT_STATUSES.includes(business.status),
     missingDetails, missingDocuments,
     requiredDocuments: requiredDocuments.map(({ key, label, required, help }) => ({ key, label, required: required !== false, help: help ?? null, uploaded: uploaded.has(key), fileName: uploaded.get(key)?.fileName ?? null })),
   };
@@ -52,12 +57,17 @@ export async function viewableBusiness(user, permissions, businessId, select = '
   ensure(same(business.owner, user._id) || permissions?.has(REVIEWER_PERMISSION), 403, 'FORBIDDEN', 'You do not have access to these documents');
   return business;
 }
-/** The owner, while the business can still be edited (draft or rejected). */
-async function editableBusiness(user, businessId, select = '') {
+/** The owner, while documents can be changed (DOCUMENT_STATUSES: any status except suspended). */
+async function documentsBusiness(user, businessId, select = '') {
   const business = await findBusiness(businessId, select);
   ensure(same(business.owner, user._id), 403, 'OWNER_REQUIRED', 'Only the business owner can change its documents');
-  if (!EDITABLE_STATUSES.includes(business.status)) throw underReview(business);
+  ensure(DOCUMENT_STATUSES.includes(business.status), 409, 'INVALID_STATE', "Documents can't be changed while your business is paused.");
   return business;
+}
+/** After a submitted (pending or approved) business adds a document, let reviewers know. */
+async function noteDocumentForReview(business, label) {
+  if (!['pending', 'approved'].includes(business.status)) return;
+  await notifyReviewers(business, undefined, { title: 'Document added', message: `${business.name || 'A business'} added "${label}". Please review it.` });
 }
 export const underReview = business => new ApiError(409, business.status === 'pending' ? 'UNDER_REVIEW' : 'INVALID_STATE', business.status === 'pending' ? "We're checking your documents. You can make changes after the review." : 'Documents can only be changed before the business is submitted or after it is rejected.');
 
@@ -85,7 +95,7 @@ export async function requiredDocuments(user, permissions, businessId) {
 export async function presignDocument(user, input, { storage, baseUrl }) {
   const businessId = input.businessId ?? (await Provider.findOne({ owner: user._id }).select('_id').lean())?._id;
   ensure(businessId, 404, 'BUSINESS_NOT_FOUND', 'Create your business first, then add its documents.');
-  const business = await editableBusiness(user, businessId);
+  const business = await documentsBusiness(user, businessId);
   await checkDocument(business, input);
   requireStorage(storage);
   const key = documentKey(String(business._id), input.documentType, randomUUID(), input.contentType);
@@ -109,8 +119,8 @@ export async function listDocuments(user, permissions, businessId, ctx) {
  * checking that it exists in storage with the same size and type. One file per documentType (a new one replaces it).
  */
 export async function attachDocument(user, businessId, input, ctx) {
-  const business = await editableBusiness(user, businessId);
-  await checkDocument(business, input);
+  const business = await documentsBusiness(user, businessId);
+  const definition = await checkDocument(business, input);
   requireStorage(ctx.storage);
   const parsed = parseKey(input.key);
   ensure(parsed && parsed.businessId === String(business._id) && parsed.documentType === input.documentType && parsed.ext === CONTENT_TYPES[input.contentType], 422, 'INVALID_UPLOAD_KEY', 'This upload does not belong to this document. Please upload the file again.');
@@ -119,23 +129,27 @@ export async function attachDocument(user, businessId, input, ctx) {
   ensure(stored.sizeBytes === input.sizeBytes && stored.contentType === input.contentType, 422, 'UPLOAD_MISMATCH', "The uploaded file doesn't match. Please upload it again.");
   const document = { documentType: input.documentType, key: input.key, fileName: input.fileName, contentType: input.contentType, sizeBytes: input.sizeBytes, uploadedAt: new Date() };
   const replaced = await transaction(async session => {
-    const current = await Provider.findOne({ _id: business._id, status: { $in: EDITABLE_STATUSES } }).select('+documents').session(session);
-    if (!current) throw underReview(await findBusiness(business._id));
+    const current = await Provider.findOne({ _id: business._id, status: { $in: DOCUMENT_STATUSES } }).select('+documents').session(session);
+    ensure(current, 409, 'INVALID_STATE', "Documents can't be changed while your business is paused.");
     const previous = (current.documents ?? []).filter(doc => doc.documentType === input.documentType && doc.key !== input.key);
     current.documents = [...(current.documents ?? []).filter(doc => doc.documentType !== input.documentType), document];
     await current.save({ session });
     return previous.map(doc => doc.key);
   });
   for (const key of replaced) await removeQuietly(ctx.storage, key);
+  await noteDocumentForReview(business, definition?.label ?? input.documentType);
   return listDocuments(user, null, business._id, ctx);
 }
-/** DELETE /businesses/:id/documents/:documentId (draft or rejected only). */
+/** DELETE /businesses/:id/documents/:documentId: while draft/rejected, or later if that document isn't required. */
 export async function removeDocument(user, businessId, documentId, ctx) {
-  const business = await editableBusiness(user, businessId, '+documents');
+  const business = await documentsBusiness(user, businessId, '+documents');
   const doc = (business.documents ?? []).find(d => same(d._id, documentId));
   ensure(doc, 404, 'NOT_FOUND', 'Document not found');
-  const result = await Provider.updateOne({ _id: business._id, status: { $in: EDITABLE_STATUSES } }, { $pull: { documents: { _id: doc._id } } });
-  if (!result.matchedCount) throw underReview(await findBusiness(business._id));
+  const required = (await requiredDocumentsFor(business.type)).find(d => d.key === doc.documentType)?.required !== false;
+  const statuses = required ? EDITABLE_STATUSES : DOCUMENT_STATUSES;
+  if (!statuses.includes(business.status)) throw new ApiError(409, 'DOCUMENT_REQUIRED', 'This document is required. You can replace it with a new file, but not remove it.');
+  const result = await Provider.updateOne({ _id: business._id, status: { $in: statuses } }, { $pull: { documents: { _id: doc._id } } });
+  if (!result.matchedCount) throw new ApiError(409, 'INVALID_STATE', "Documents can't be changed right now. Please refresh and try again.");
   await removeQuietly(ctx.storage, doc.key);
   return listDocuments(user, null, business._id, ctx);
 }

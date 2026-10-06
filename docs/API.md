@@ -291,7 +291,7 @@ stateDiagram-v2
   approved --> suspended: admin review (reason)
 ```
 
-Only `approved` businesses are public, bookable and can use the dashboard. Details and documents can be changed while `draft` or `rejected`; `pending` is locked (`409 UNDER_REVIEW`).
+Only `approved` businesses are public, bookable and can use the dashboard. Details can be changed while `draft` or `rejected` (`pending`: `409 UNDER_REVIEW`). Documents can be added or replaced while `draft`, `rejected`, `pending` or `approved` (`onboarding.canEditDocuments`), not while `suspended` (`409 INVALID_STATE`); one added after submitting notifies reviewers ("Document added"). Removing: while draft/rejected, or later only if the document isn't required (`409 DOCUMENT_REQUIRED`). With `BUSINESS_DOCUMENTS_REQUIRED=false` (the default for now) every document is `required:false` (also in `/providers/catalog`), `missingDocuments` is `[]`, and submit needs only the details.
 
 **POST `/businesses/onboarding` — 201** (wizard step 1, the business type; any create field from section 2 may be sent too, all optional except `type`):
 
@@ -342,7 +342,8 @@ Rules: content types `image/jpeg`, `image/png`, `image/webp`, `application/pdf`;
 | 422 | `UPLOAD_MISMATCH` | The uploaded file doesn't match. Please upload it again. |
 | 404 | `BUSINESS_NOT_FOUND` | Create your business first, then add its documents. (presign without a business) |
 | 403 | `OWNER_REQUIRED` | not the owner |
-| 409 | `UNDER_REVIEW` / `INVALID_STATE` | pending (under review) / approved or suspended |
+| 409 | `INVALID_STATE` | suspended (documents can't be changed while paused) |
+| 409 | `DOCUMENT_REQUIRED` | removing a required document after submitting (replace it instead) |
 | 503 | `UPLOADS_UNAVAILABLE` | storage not configured (production without S3) |
 
 **GET `/businesses/:businessId/documents`** (owner, or an admin with `providers.review`; others `403 FORBIDDEN`):
@@ -805,7 +806,7 @@ Seeded admin has `users.read`, `roles.manage`, `providers.review`, `offers.manag
 - **PATCH `/admin/providers/:providerId/review`** — `{ "status":"approved" }` or `{ "status":"rejected", "reason":"The licence photo is blurry." }`; `providers.review`. `reason` (≤500) is required to reject or suspend ("Please give a reason.") and optional to approve. Allowed transitions: pending → approved/rejected; rejected → approved; approved → suspended; suspended → approved/rejected; a `draft` (not submitted) cannot be reviewed (`409 INVALID_STATE`). The owner gets a `provider_review` notification (section 2.2). Suspension preserves existing appointments but blocks new discovery/operations.
 - **GET/POST `/admin/permissions`** — create `{ "key":"custom.read", "description":"Read a future module" }`; `roles.manage`.
 - **GET `/admin/roles`** — `roles.manage`.
-- **PUT `/admin/roles/:key/permissions`** — `{ "permissions":["reports.read"] }`; creates/updates custom role. Keys must already exist in the permission catalog. Protected `admin` role cannot be edited.
+- **PUT `/admin/roles/:key/permissions`** — `{ "permissions":["reports.read"] }`; creates/updates custom role. Keys must already exist in the permission catalog. Protected `admin` role cannot be edited. The customer/business roles `user`, `doctor`, `provider` can't get admin permissions (`422 ROLE_NOT_ASSIGNABLE`; `[]` is allowed) and any permission stored on them is ignored. **GET `/admin/roles`** items include `assignable` (false for `admin`, `user`, `doctor`, `provider`).
 - **PUT `/admin/users/:userId/roles`** — `{ "roles":["user","analyst"] }`; replaces role list and invalidates outstanding access tokens. Existing refresh tokens use the new roles on next refresh. Cannot target yourself.
 - **GET `/admin/reports?from=2026-10-01T00:00:00Z&to=2026-11-01T00:00:00Z`** — `reports.read`, maximum 366 days. User/provider/subscription counts use creation date; appointment counts use scheduled start; captured payment totals use paid update date. Revenue is gross captured amount, not net settlement or refunds.
 - **GET `/admin/audit-logs`** — paginated, `reports.read`.

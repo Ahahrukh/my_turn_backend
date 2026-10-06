@@ -1,4 +1,5 @@
 import { Notification, Device, Role, User } from '../../models/index.js';
+import { isStaffRole } from '../../common/roles.js';
 import { pageOf } from '../../common/http.js';
 import { ensure } from '../../common/errors.js';
 // `type` and `resourceId` narrow the inbox, e.g. the Live Queue screen's broadcasts for one token.
@@ -21,8 +22,8 @@ export async function removeDevice(user, deviceId) {
   ensure(result.deletedCount, 404, 'NOT_FOUND', 'Device not found'); return { deleted: true };
 }
 export const devices = user => Device.find({ user: user._id }).select('_id platform updatedAt').lean();
-export async function notifyReviewers(provider, session) {
-  const roles = await Role.find({ permissions: 'providers.review' }).session(session).lean();
+export async function notifyReviewers(provider, session, { title = 'New provider application', message = 'A provider application is awaiting review.' } = {}) {
+  const roles = (await Role.find({ permissions: 'providers.review' }).session(session).lean()).filter(role => isStaffRole(role.key));
   const reviewers = await User.find({ active: true, roles: { $in: roles.map(role => role.key) } }).select('_id').session(session).lean();
-  if (reviewers.length) await Notification.create(reviewers.map(user => ({ user: user._id, type: 'provider_application', title: 'New provider application', message: 'A provider application is awaiting review.', resourceId: String(provider._id) })), { session });
+  if (reviewers.length) await Notification.create(reviewers.map(user => ({ user: user._id, type: 'provider_application', title, message, resourceId: String(provider._id) })), { session });
 }

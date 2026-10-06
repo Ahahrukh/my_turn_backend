@@ -29,7 +29,10 @@ const schema = z.object({
   BUSINESS_DOCUMENTS_REQUIRED: flag('false'),
   // The API's public origin as browsers see it, e.g. https://api.myturnindia.com, used for absolute links such as upload
   // URLs. Without it, X-Forwarded-Proto (from a TLS-terminating proxy) or the request's own scheme and Host are used.
-  PUBLIC_API_URL: z.preprocess(v => (v === '' ? undefined : v), z.url({ protocol: /^https?$/ }).transform(v => v.replace(/\/+$/, '')).optional()),
+  PUBLIC_API_URL: z.preprocess(v => (v === '' ? undefined : v), z.url({ protocol: /^https?$/ })
+    .transform(v => v.replace(/\/+$/, '').replace(/\/api\/v1$/, ''))
+    .refine(v => { const u = new URL(v); return u.pathname === '/' && !u.search && !u.hash; }, 'Use only the origin, e.g. https://api.myturnindia.com (no path)')
+    .optional()),
   // "It's almost your turn" fires once per token when this many people (or fewer) are ahead.
   TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(3),
   // Mobile OTP login. `console` logs codes to the server log (never in production); `msg91` sends real SMS.

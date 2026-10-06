@@ -18,7 +18,7 @@ adminRoutes.get('/providers/:providerId', permit('providers.review'), params('pr
 // A reason is required to reject or suspend (the owner sees it); optional when approving.
 adminRoutes.patch('/providers/:providerId/review', permit('providers.review'), params('providerId'), validate(z.object({ status: z.enum(['approved', 'rejected', 'suspended']), reason: text(500).optional() }).strict()
   .refine(v => v.status === 'approved' || v.reason, { message: 'Please give a reason.', path: ['reason'] })), controller.review);
-adminRoutes.get('/roles', permit('roles.manage'), validate(pagination, 'query'), controller.listResource(Role));
+adminRoutes.get('/roles', permit('roles.manage'), validate(pagination, 'query'), controller.roleList(Role));
 adminRoutes.put('/roles/:key/permissions', permit('roles.manage'), validate(z.object({ key }), 'params'), validate(z.object({ permissions: z.array(key).max(100) }).strict()), controller.rolePermissions);
 adminRoutes.get('/reports', permit('reports.read'), validate(z.object({ from: dateTime, to: dateTime }).refine(v => v.to > v.from && v.to - v.from <= 366 * 86400000, 'Report range must be positive and at most 366 days'), 'query'), controller.reports);
 adminRoutes.get('/audit-logs', permit('reports.read'), validate(pagination, 'query'), controller.listResource(AuditLog));
