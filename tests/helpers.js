@@ -4,10 +4,15 @@ import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import request from 'supertest';
 export const api = '/api/v1';
-export const auth = user => ({ Authorization: `Bearer ${user.accessToken}` });
+export const auth = (user) => ({ Authorization: `Bearer ${user.accessToken}` });
 /** In-memory replica set + seeded catalog + app. Never import src modules that read src/config/env.js before this runs. */
 export async function start(env = {}, adapters = {}) {
-  Object.assign(process.env, { NODE_ENV: 'test', JWT_SECRET: 'test-queue-secret-with-at-least-32-characters', LOG_LEVEL: 'silent', ...env });
+  Object.assign(process.env, {
+    NODE_ENV: 'test',
+    JWT_SECRET: 'test-queue-secret-with-at-least-32-characters',
+    LOG_LEVEL: 'silent',
+    ...env,
+  });
   const repl = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });
   process.env.MONGODB_URI = repl.getUri('my_turn_queue_test');
   // Safety: if src/config/env.js was imported before this point (a test file importing an env-reading module at the
@@ -15,29 +20,54 @@ export async function start(env = {}, adapters = {}) {
   const { env: parsed } = await import('../src/config/env.js');
   if (parsed.MONGODB_URI !== process.env.MONGODB_URI || parsed.NODE_ENV !== 'test') {
     await repl.stop();
-    throw new Error('src/config/env.js was loaded before the test environment was set; import env-reading modules inside the test (after start()).');
+    throw new Error(
+      'src/config/env.js was loaded before the test environment was set; import env-reading modules inside the test (after start()).',
+    );
   }
-  const { connectDatabase } = await import('../src/config/database.js'); await connectDatabase();
-  const { seed } = await import('../scripts/seed.js'); await seed({ email: 'admin@example.com', password: 'Admin-password-123' });
+  const { connectDatabase } = await import('../src/config/database.js');
+  await connectDatabase();
+  const { seed } = await import('../scripts/seed.js');
+  await seed({ email: 'admin@example.com', password: 'Admin-password-123' });
   const { createApp } = await import('../src/app.js');
   const sent = new Map();
-  const sms = { sendOtp: async (mobile, code) => { sent.set(mobile, code); } };
+  const sms = {
+    sendOtp: async (mobile, code) => {
+      sent.set(mobile, code);
+    },
+  };
   // `adapters` may be a function, called once the test environment is set (so it can import env-reading modules).
-  const app = createApp({ sms, gateway: { createOrder: async () => ({ id: 'order_test' }), fetchPayment: async () => null }, ai: {}, ...(typeof adapters === 'function' ? await adapters() : adapters) });
-  return { repl, app, sent, sms, models: await import('../src/models/index.js'), env: (await import('../src/config/env.js')).env };
+  const app = createApp({
+    sms,
+    gateway: { createOrder: async () => ({ id: 'order_test' }), fetchPayment: async () => null },
+    ai: {},
+    ...(typeof adapters === 'function' ? await adapters() : adapters),
+  });
+  return {
+    repl,
+    app,
+    sent,
+    sms,
+    models: await import('../src/models/index.js'),
+    env: (await import('../src/config/env.js')).env,
+  };
 }
 /** Pins the API clock (src/common/time.js) to `iso`; call with no argument to restore the real clock. */
 export async function pinClock(iso) {
   const { setClock } = await import('../src/common/time.js');
   setClock(iso ? () => new Date(iso) : undefined);
 }
-export async function stop(repl) { await mongoose.disconnect(); await repl?.stop(); }
+export async function stop(repl) {
+  await mongoose.disconnect();
+  await repl?.stop();
+}
 /** Signs a mobile number in (or up, with `name`: age and sex default to 30 / "other") through the real OTP endpoints. */
 export async function otpLogin(ctx, mobile, name, details = {}) {
   const requested = await request(ctx.app).post(`${api}/auth/otp/request`).send({ mobile });
   assert.equal(requested.status, 200, JSON.stringify(requested.body));
   const normalized = requested.body.data.mobile;
-  const verified = await request(ctx.app).post(`${api}/auth/otp/verify`).send({ mobile, code: ctx.sent.get(normalized), ...(name ? { name, age: 30, sex: 'other', ...details } : {}) });
+  const verified = await request(ctx.app)
+    .post(`${api}/auth/otp/verify`)
+    .send({ mobile, code: ctx.sent.get(normalized), ...(name ? { name, age: 30, sex: 'other', ...details } : {}) });
   assert.equal(verified.status, 200, JSON.stringify(verified.body));
   return verified.body.data;
 }

@@ -1,25 +1,26 @@
 import { handle } from '../../common/http.js';
-import { Provider } from '../../models/index.js';
-import { ensure } from '../../common/errors.js';
 import * as service from './queue.service.js';
-export const book = handle(req => service.book(req.user, req.params.businessId, req.input.body, req.app.locals.travel), 201);
-export const walkIn = handle(req => service.walkIn(req.user, req.params.businessId, req.input.body), 201);
-export const queue = handle(async req => {
-  const business = await Provider.findOne({ _id: req.params.businessId, status: 'approved' }).lean();
-  ensure(business, 404, 'NOT_FOUND', 'Business not found');
-  return service.queueStats(business);
-});
-export const next = handle(req => service.next(req.user, req.params.businessId));
-export const pause = handle(req => service.pause(req.user, req.params.businessId, req.input.body));
-export const availability = handle(req => service.setAvailability(req.user, req.params.businessId, req.input.body));
-export const broadcast = handle(req => service.broadcast(req.user, req.params.businessId, req.input.body));
-export const listForBusiness = handle(req => service.listForBusiness(req.user, req.params.businessId, req.input.query));
-export const customers = handle(req => service.customers(req.user, req.params.businessId, req.input.query));
-export const analytics = handle(req => service.analytics(req.user, req.params.businessId, req.input.query));
-export const mine = handle(req => service.mine(req.user, req.input.query, req.app.locals.travel));
-export const detail = handle(req => service.detail(req.user, req.params.tokenId, req.input.query, req.app.locals.travel));
-export const cancel = handle(req => service.cancel(req.user, req.params.tokenId, req.input.body));
-export const arrive = handle(req => service.arrive(req.user, req.params.tokenId));
-export const call = handle(req => service.call(req.user, req.params.tokenId));
-export const reschedule = handle(req => service.reschedule(req.user, req.params.tokenId, req.input.body));
-export const act = action => handle(req => service.act(req.user, req.params.tokenId, action));
+export const book = handle(
+  (req) => service.book(req.user, req.params.businessId, req.input.body, req.app.locals.travel),
+  201,
+);
+export const walkIn = handle((req) => service.walkIn(req.user, req.params.businessId, req.input.body), 201);
+export const queue = handle((req) => service.liveQueue(req.params.businessId));
+export const next = handle((req) => service.next(req.user, req.params.businessId));
+export const pause = handle((req) => service.pause(req.user, req.params.businessId, req.input.body));
+export const availability = handle((req) => service.setAvailability(req.user, req.params.businessId, req.input.body));
+export const broadcast = handle((req) => service.broadcast(req.user, req.params.businessId, req.input.body));
+export const listForBusiness = handle((req) =>
+  service.listForBusiness(req.user, req.params.businessId, req.input.query),
+);
+export const customers = handle((req) => service.customers(req.user, req.params.businessId, req.input.query));
+export const analytics = handle((req) => service.analytics(req.user, req.params.businessId, req.input.query));
+export const mine = handle((req) => service.mine(req.user, req.input.query, req.app.locals.travel));
+export const detail = handle((req) =>
+  service.detail(req.user, req.params.tokenId, req.input.query, req.app.locals.travel),
+);
+export const cancel = handle((req) => service.cancel(req.user, req.params.tokenId, req.input.body));
+export const arrive = handle((req) => service.arrive(req.user, req.params.tokenId));
+export const call = handle((req) => service.call(req.user, req.params.tokenId));
+export const reschedule = handle((req) => service.reschedule(req.user, req.params.tokenId, req.input.body));
+export const act = (action) => handle((req) => service.act(req.user, req.params.tokenId, action));

@@ -27,21 +27,45 @@ import { tokenRoutes } from './modules/queue/queue.routes.js';
 import { uploadRoutes } from './modules/uploads/uploads.routes.js';
 import { createStorage } from './modules/uploads/storage.js';
 import { createTravel } from './modules/travel/travel.service.js';
-export function createApp({ gateway = createGateway(), ai = createAI(), sms = createSmsGateway(), storage = createStorage(), travel = createTravel() } = {}) {
+export function createApp({
+  gateway = createGateway(),
+  ai = createAI(),
+  sms = createSmsGateway(),
+  storage = createStorage(),
+  travel = createTravel(),
+} = {}) {
   const app = express();
-  app.locals.gateway = gateway; app.locals.ai = ai; app.locals.sms = sms; app.locals.storage = storage; app.locals.travel = travel;
-  app.disable('x-powered-by'); app.set('trust proxy', env.TRUST_PROXY);
+  app.locals.gateway = gateway;
+  app.locals.ai = ai;
+  app.locals.sms = sms;
+  app.locals.storage = storage;
+  app.locals.travel = travel;
+  app.disable('x-powered-by');
+  app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
-  app.use(pinoHttp({ logger, genReqId: () => randomUUID(), serializers: {
-    req: req => ({ id: req.id, method: req.method, path: req.url?.split('?')[0] }),
-    res: res => ({ statusCode: res.statusCode }),
-  }, autoLogging: env.NODE_ENV !== 'test' }));
-  app.use((req, res, next) => { res.setHeader('X-Request-Id', req.id); res.setHeader('Cache-Control', 'no-store'); next(); });
+  app.use(
+    pinoHttp({
+      logger,
+      genReqId: () => randomUUID(),
+      serializers: {
+        req: (req) => ({ id: req.id, method: req.method, path: req.url?.split('?')[0] }),
+        res: (res) => ({ statusCode: res.statusCode }),
+      },
+      autoLogging: env.NODE_ENV !== 'test',
+    }),
+  );
+  app.use((req, res, next) => {
+    res.setHeader('X-Request-Id', req.id);
+    res.setHeader('Cache-Control', 'no-store');
+    next();
+  });
   // Any website may call the API (CORS allows all origins; CORS_ORIGINS is not read). Safe because auth is a Bearer
   // token, not a cookie, so other sites can't act as a signed-in user.
   app.use(cors());
   app.get('/health', (_req, res) => res.json({ status: 'ok' }));
-  app.get('/ready', (_req, res) => res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }));
+  app.get('/ready', (_req, res) =>
+    res.status(mongoose.connection.readyState === 1 ? 200 : 503).json({ ready: mongoose.connection.readyState === 1 }),
+  );
   // Signatures must use the unmodified body, before express.json runs.
   app.post('/api/v1/billing/webhook', express.raw({ type: 'application/json', limit: '256kb' }), webhook);
   app.use('/api', limiter({ windowMs: 60000, limit: 200 }));

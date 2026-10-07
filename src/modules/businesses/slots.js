@@ -14,14 +14,14 @@ import { sessionsFor, timezoneOf, APPOINTMENT_DAYS_AHEAD } from './hours.js';
 /** Every slot is 10 minutes, for every business (Provider.slotMinutes is ignored). */
 export const SLOT_MINUTES = 10;
 /** How many upcoming free slots are listed as `next` (per session and for the day) and on business cards. */
-export const NEXT_SLOT_COUNT = 5;
+const NEXT_SLOT_COUNT = 5;
 /** Token statuses that no longer hold their slot. Every other status (waiting… completed, skipped) keeps it. */
-export const FREED_STATUSES = ['cancelled', 'no_show'];
-export const SLOT_STATUSES = ['free', 'taken', 'past'];
+const FREED_STATUSES = ['cancelled', 'no_show'];
 export const slotMinutesOf = () => SLOT_MINUTES;
 
 const bookedRange = (booking, timeZone) => {
-  const start = localNow(timeZone, booking.slotStart), end = localNow(timeZone, booking.slotEnd);
+  const start = localNow(timeZone, booking.slotStart),
+    end = localNow(timeZone, booking.slotEnd);
   return { start: toTime(start.minutes), end: toTime(end.minutes), startAt: booking.slotStart, endAt: booking.slotEnd };
 };
 const plain = ({ status, ...slot }) => slot;
@@ -39,49 +39,100 @@ const plain = ({ status, ...slot }) => slot;
  * days are bookable; other dates list their sessions with no slots.
  */
 export function computeAvailability(business, date, bookings, at = clockNow()) {
-  const timeZone = timezoneOf(business), step = SLOT_MINUTES, nowMs = at.getTime();
+  const timeZone = timezoneOf(business),
+    step = SLOT_MINUTES,
+    nowMs = at.getTime();
   const today = localNow(timeZone, at).day;
   const isBookable = date >= today && date <= addDays(today, APPOINTMENT_DAYS_AHEAD);
-  const held = bookings.map(b => [b.slotStart.getTime(), b.slotEnd.getTime()]);
-  let overallLast = null, remainingToday = 0, hasEnded = true;
+  const held = bookings.map((b) => [b.slotStart.getTime(), b.slotEnd.getTime()]);
+  let overallLast = null,
+    remainingToday = 0,
+    hasEnded = true;
   const sessions = sessionsFor(business, date).map(({ start, end }) => {
-    const startMs = zonedDate(date, start, timeZone).getTime(), endMs = startMs + (end - start) * 60000;
+    const startMs = zonedDate(date, start, timeZone).getTime(),
+      endMs = startMs + (end - start) * 60000;
     if (endMs > nowMs) hasEnded = false;
-    const inSession = bookings.filter(b => b.slotStart.getTime() >= startMs && b.slotStart.getTime() < endMs);
+    const inSession = bookings.filter((b) => b.slotStart.getTime() >= startMs && b.slotStart.getTime() < endMs);
     const last = inSession.reduce((latest, b) => (!latest || b.slotEnd > latest.slotEnd ? b : latest), null);
     if (last && (!overallLast || last.slotEnd > overallLast.slotEnd)) overallLast = last;
     const slots = [];
     if (isBookable) {
       for (let m = start; m + step <= end; m += step) {
-        const slotMs = startMs + (m - start) * 60000, slotEndMs = slotMs + step * 60000;
-        const status = slotMs < nowMs ? 'past' : held.some(([from, to]) => from < slotEndMs && to > slotMs) ? 'taken' : 'free';
-        slots.push({ start: toTime(m), end: toTime(m + step), startAt: new Date(slotMs), endAt: new Date(slotEndMs), status });
+        const slotMs = startMs + (m - start) * 60000,
+          slotEndMs = slotMs + step * 60000;
+        const status =
+          slotMs < nowMs ? 'past' : held.some(([from, to]) => from < slotEndMs && to > slotMs) ? 'taken' : 'free';
+        slots.push({
+          start: toTime(m),
+          end: toTime(m + step),
+          startAt: new Date(slotMs),
+          endAt: new Date(slotEndMs),
+          status,
+        });
       }
     }
-    const free = slots.filter(slot => slot.status === 'free');
+    const free = slots.filter((slot) => slot.status === 'free');
     remainingToday += free.length;
-    return { start: toTime(start), end: toTime(end), startAt: new Date(startMs), endAt: new Date(endMs), slots, lastBooked: last ? bookedRange(last, timeZone) : null, next: free.slice(0, NEXT_SLOT_COUNT).map(plain), remaining: free.length };
+    return {
+      start: toTime(start),
+      end: toTime(end),
+      startAt: new Date(startMs),
+      endAt: new Date(endMs),
+      slots,
+      lastBooked: last ? bookedRange(last, timeZone) : null,
+      next: free.slice(0, NEXT_SLOT_COUNT).map(plain),
+      remaining: free.length,
+    };
   });
-  const next = sessions.flatMap(s => s.next).slice(0, NEXT_SLOT_COUNT);
-  const current = next.length ? sessions.find(s => s.next.some(slot => slot.startAt.getTime() === next[0].startAt.getTime())) : null;
+  const next = sessions.flatMap((s) => s.next).slice(0, NEXT_SLOT_COUNT);
+  const current = next.length
+    ? sessions.find((s) => s.next.some((slot) => slot.startAt.getTime() === next[0].startAt.getTime()))
+    : null;
   const isClosed = sessions.length === 0;
   return {
-    date, slotMinutes: step, isClosed, isBookable, hasEnded: !isClosed && hasEnded, isFull: !isClosed && isBookable && !hasEnded && remainingToday === 0, remainingToday,
-    sessions, lastBooked: current ? current.lastBooked : overallLast ? bookedRange(overallLast, timeZone) : null, next,
+    date,
+    slotMinutes: step,
+    isClosed,
+    isBookable,
+    hasEnded: !isClosed && hasEnded,
+    isFull: !isClosed && isBookable && !hasEnded && remainingToday === 0,
+    remainingToday,
+    sessions,
+    lastBooked: current ? current.lastBooked : overallLast ? bookedRange(overallLast, timeZone) : null,
+    next,
   };
 }
 /** Every slot of the day, in order, with its status. */
-export const allSlots = availability => availability.sessions.flatMap(s => s.slots);
+export const allSlots = (availability) => availability.sessions.flatMap((s) => s.slots);
 /** The slots a booking may take right now: every free slot of the day. */
-export const offeredSlots = availability => allSlots(availability).filter(slot => slot.status === 'free').map(plain);
+export const offeredSlots = (availability) =>
+  allSlots(availability)
+    .filter((slot) => slot.status === 'free')
+    .map(plain);
 /** Compact form for business lists and cards: "Next 11:10 · 26 left today". */
-export const summaryOf = a => ({ date: a.date, lastBooked: a.lastBooked, nextSlot: a.next[0] ?? null, nextSlots: a.next, remainingToday: a.remainingToday, isFull: a.isFull, isClosed: a.isClosed });
+const summaryOf = (a) => ({
+  date: a.date,
+  lastBooked: a.lastBooked,
+  nextSlot: a.next[0] ?? null,
+  nextSlots: a.next,
+  remainingToday: a.remainingToday,
+  isFull: a.isFull,
+  isClosed: a.isClosed,
+});
 
 // ---------- Database reads ----------
-export const holdsSlot = { status: { $nin: FREED_STATUSES }, slotStart: { $type: 'date' } };
+const holdsSlot = { status: { $nin: FREED_STATUSES }, slotStart: { $type: 'date' } };
 /** The day's slot-holding tokens of one business (`exceptId` leaves one token out, for rescheduling it). */
-export function bookingsFor(businessId, date, { session, exceptId } = {}) {
-  return Token.find({ business: businessId, serviceDay: date, ...holdsSlot, ...(exceptId ? { _id: { $ne: exceptId } } : {}) }).select('slotStart slotEnd').session(session || null).lean();
+function bookingsFor(businessId, date, { session, exceptId } = {}) {
+  return Token.find({
+    business: businessId,
+    serviceDay: date,
+    ...holdsSlot,
+    ...(exceptId ? { _id: { $ne: exceptId } } : {}),
+  })
+    .select('slotStart slotEnd')
+    .session(session || null)
+    .lean();
 }
 export async function availabilityFor(business, date, options) {
   return computeAvailability(business, date, await bookingsFor(business._id, date, options));
@@ -90,10 +141,29 @@ export async function availabilityFor(business, date, options) {
 export async function todaySummaries(businesses) {
   if (!businesses.length) return new Map();
   const at = clockNow();
-  const days = new Map(businesses.map(b => [String(b._id), localNow(timezoneOf(b), at).day]));
-  const rows = await Token.find({ business: { $in: businesses.map(b => b._id) }, serviceDay: { $in: [...new Set(days.values())] }, ...holdsSlot }).select('business serviceDay slotStart slotEnd').lean();
-  return new Map(businesses.map(b => {
-    const id = String(b._id), day = days.get(id);
-    return [id, summaryOf(computeAvailability(b, day, rows.filter(r => String(r.business) === id && r.serviceDay === day), at))];
-  }));
+  const days = new Map(businesses.map((b) => [String(b._id), localNow(timezoneOf(b), at).day]));
+  const rows = await Token.find({
+    business: { $in: businesses.map((b) => b._id) },
+    serviceDay: { $in: [...new Set(days.values())] },
+    ...holdsSlot,
+  })
+    .select('business serviceDay slotStart slotEnd')
+    .lean();
+  return new Map(
+    businesses.map((b) => {
+      const id = String(b._id),
+        day = days.get(id);
+      return [
+        id,
+        summaryOf(
+          computeAvailability(
+            b,
+            day,
+            rows.filter((r) => String(r.business) === id && r.serviceDay === day),
+            at,
+          ),
+        ),
+      ];
+    }),
+  );
 }

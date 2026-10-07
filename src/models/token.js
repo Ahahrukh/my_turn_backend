@@ -1,0 +1,79 @@
+import { make, ref } from './common.js';
+
+// Queue token (the prototype's "appointment"). `serviceDay` is the business-local day ("YYYY-MM-DD") the token is for;
+// numbers run 1, 2, 3… per business per service day (in booking order). `active` mirrors ACTIVE_STATUSES so the unique
+// indexes below can enforce "one active token per user per business per day" and "one active token per time slot".
+// `slotStart`/`slotEnd` is the token's time slot (online and walk-in tokens share one timeline); `slot` is its "HH:MM".
+export const TOKEN_STATUSES = [
+  'pending',
+  'waiting',
+  'confirmed',
+  'arrived',
+  'called',
+  'completed',
+  'skipped',
+  'no_show',
+  'cancelled',
+];
+
+export const Token = make(
+  'Token',
+  {
+    business: ref('Provider', { required: true }),
+    user: ref('User'),
+    createdBy: ref('User'),
+    customerName: String,
+    customerPhone: String,
+    isWalkIn: { type: Boolean, default: false },
+    type: { type: String, enum: ['queue', 'appointment'], default: 'queue' },
+    serviceDay: { type: String, required: true },
+    slot: String,
+    slotStart: Date,
+    slotEnd: Date,
+    tokenNumber: { type: Number, required: true },
+    status: { type: String, enum: TOKEN_STATUSES, required: true },
+    active: { type: Boolean, required: true },
+    // Public code shown on every token screen, "TKN" + 3 digits + "MT" (TKN910MT), unique per business per service day.
+    tokenCode: String,
+    // Travel from the customer to the business (travel module): road distance, minutes to reach, how it was computed.
+    distanceMeters: Number,
+    travelMinutes: Number,
+    travelSource: { type: String, enum: ['google', 'estimate'] },
+    travelComputedAt: Date,
+    recommendation: String,
+    note: String,
+    idempotencyKey: String,
+    confirmedAt: Date,
+    arrivedAt: Date,
+    calledAt: Date,
+    completedAt: Date,
+    skippedAt: Date,
+    noShowAt: Date,
+    rescheduledAt: Date,
+    cancelledAt: Date,
+    cancelledBy: ref('User'),
+    cancellationReason: String,
+    alertSentAt: Date,
+  },
+  [
+    [{ business: 1, serviceDay: 1, tokenNumber: 1 }, { unique: true }],
+    [
+      { business: 1, serviceDay: 1, user: 1 },
+      { unique: true, partialFilterExpression: { active: true, user: { $type: 'objectId' } } },
+    ],
+    [
+      { createdBy: 1, idempotencyKey: 1 },
+      { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
+    ],
+    [
+      { business: 1, slotStart: 1 },
+      { unique: true, partialFilterExpression: { active: true, slotStart: { $type: 'date' } } },
+    ],
+    [
+      { business: 1, serviceDay: 1, tokenCode: 1 },
+      { unique: true, partialFilterExpression: { tokenCode: { $type: 'string' } } },
+    ],
+    [{ business: 1, serviceDay: 1, status: 1 }, {}],
+    [{ user: 1, serviceDay: -1 }, {}],
+  ],
+);

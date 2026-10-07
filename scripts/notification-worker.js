@@ -18,15 +18,26 @@ async function retryWebhooks() {
   try {
     const { due, handled } = await retryPendingWebhooks(payments);
     if (due) logger.info({ due, handled }, 'Retried webhook events');
-  } catch { logger.error('Webhook retry failed'); }
+  } catch {
+    logger.error('Webhook retry failed');
+  }
 }
 let stopping = false;
-for (const signal of ['SIGTERM', 'SIGINT']) process.on(signal, () => { stopping = true; });
+for (const signal of ['SIGTERM', 'SIGINT'])
+  process.on(signal, () => {
+    stopping = true;
+  });
 logger.info('Push notification and webhook retry worker started');
 try {
   while (!stopping) {
     await retryWebhooks();
-    try { if (!await deliverNext(gateway)) await setTimeout(2000); }
-    catch { logger.error('Notification worker database operation failed'); await setTimeout(2000); }
+    try {
+      if (!(await deliverNext(gateway))) await setTimeout(2000);
+    } catch {
+      logger.error('Notification worker database operation failed');
+      await setTimeout(2000);
+    }
   }
-} finally { await mongoose.disconnect(); }
+} finally {
+  await mongoose.disconnect();
+}

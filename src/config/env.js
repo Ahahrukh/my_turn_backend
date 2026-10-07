@@ -1,7 +1,11 @@
 import 'dotenv/config';
 import { z } from 'zod';
 
-const flag = fallback => z.enum(['true', 'false']).default(fallback).transform(value => value === 'true');
+const flag = (fallback) =>
+  z
+    .enum(['true', 'false'])
+    .default(fallback)
+    .transform((value) => value === 'true');
 const schema = z.object({
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
   PORT: z.coerce.number().int().min(1).max(65535).default(4000),
@@ -11,7 +15,10 @@ const schema = z.object({
   CORS_ORIGINS: z.string().default('*'),
   TRUST_PROXY: z.coerce.number().int().min(0).default(0),
   // Shared with the web app's server-side proxy: with it, X-Client-IP is trusted as the caller's address for rate limits.
-  PROXY_SECRET: z.string().default('').refine(v => !v || v.length >= 32, 'PROXY_SECRET must be at least 32 characters'),
+  PROXY_SECRET: z
+    .string()
+    .default('')
+    .refine((v) => !v || v.length >= 32, 'PROXY_SECRET must be at least 32 characters'),
   LOG_LEVEL: z.enum(['silent', 'fatal', 'error', 'warn', 'info', 'debug', 'trace']).default('info'),
   RAZORPAY_KEY_ID: z.string().default(''),
   RAZORPAY_KEY_SECRET: z.string().default(''),
@@ -29,10 +36,17 @@ const schema = z.object({
   BUSINESS_DOCUMENTS_REQUIRED: flag('false'),
   // The API's public origin as browsers see it, e.g. https://api.myturnindia.com, used for absolute links such as upload
   // URLs. Without it, X-Forwarded-Proto (from a TLS-terminating proxy) or the request's own scheme and Host are used.
-  PUBLIC_API_URL: z.preprocess(v => (v === '' ? undefined : v), z.url({ protocol: /^https?$/ })
-    .transform(v => v.replace(/\/+$/, '').replace(/\/api\/v1$/, ''))
-    .refine(v => { const u = new URL(v); return u.pathname === '/' && !u.search && !u.hash; }, 'Use only the origin, e.g. https://api.myturnindia.com (no path)')
-    .optional()),
+  PUBLIC_API_URL: z.preprocess(
+    (v) => (v === '' ? undefined : v),
+    z
+      .url({ protocol: /^https?$/ })
+      .transform((v) => v.replace(/\/+$/, '').replace(/\/api\/v1$/, ''))
+      .refine((v) => {
+        const u = new URL(v);
+        return u.pathname === '/' && !u.search && !u.hash;
+      }, 'Use only the origin, e.g. https://api.myturnindia.com (no path)')
+      .optional(),
+  ),
   // "It's almost your turn" fires once per token when this many people (or fewer) are ahead.
   TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(3),
   // Mobile OTP login. `console` logs codes to the server log (never in production); `msg91` sends real SMS.
@@ -47,18 +61,26 @@ const schema = z.object({
   // Business documents. `s3` (private bucket, presigned URLs) or `local` (files under ./uploads, development and tests
   // only). Unset: `s3` when AWS_S3_BUCKET is set, otherwise `local` outside production (uploads are off in production).
   // Empty (as shipped in .env.example) means unset, not an invalid value that stops the server from starting.
-  UPLOAD_DRIVER: z.preprocess(v => (v === '' ? undefined : v), z.enum(['s3', 'local']).optional()),
+  UPLOAD_DRIVER: z.preprocess((v) => (v === '' ? undefined : v), z.enum(['s3', 'local']).optional()),
   AWS_REGION: z.string().default(''),
   AWS_S3_BUCKET: z.string().default(''),
   // Optional: without them the AWS SDK's default credential chain (for example an instance role) is used.
   AWS_ACCESS_KEY_ID: z.string().default(''),
   AWS_SECRET_ACCESS_KEY: z.string().default(''),
   // Optional key prefix inside the bucket, e.g. "prod/" (letters, digits, - _ . and /, ending in /).
-  AWS_S3_PREFIX: z.string().regex(/^([A-Za-z0-9._-]+\/)*$/, 'Use letters, digits, - _ . and end with /').default(''),
+  AWS_S3_PREFIX: z
+    .string()
+    .regex(/^([A-Za-z0-9._-]+\/)*$/, 'Use letters, digits, - _ . and end with /')
+    .default(''),
 });
 const result = schema.safeParse(process.env);
-if (!result.success) throw new Error(`Invalid environment: ${result.error.issues.map(i => `${i.path.join('.')}: ${i.message}`).join('; ')}`);
+if (!result.success)
+  throw new Error(
+    `Invalid environment: ${result.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; ')}`,
+  );
 export const env = result.data;
 if (env.NODE_ENV === 'production' && env.JWT_SECRET.startsWith('replace-')) throw new Error('Set a random JWT_SECRET');
-if (env.NODE_ENV === 'production' && env.UPLOAD_DRIVER === 'local') throw new Error('UPLOAD_DRIVER=local is for development only; use s3 in production');
-if (env.UPLOAD_DRIVER === 's3' && (!env.AWS_REGION || !env.AWS_S3_BUCKET)) throw new Error('UPLOAD_DRIVER=s3 needs AWS_REGION and AWS_S3_BUCKET');
+if (env.NODE_ENV === 'production' && env.UPLOAD_DRIVER === 'local')
+  throw new Error('UPLOAD_DRIVER=local is for development only; use s3 in production');
+if (env.UPLOAD_DRIVER === 's3' && (!env.AWS_REGION || !env.AWS_S3_BUCKET))
+  throw new Error('UPLOAD_DRIVER=s3 needs AWS_REGION and AWS_S3_BUCKET');

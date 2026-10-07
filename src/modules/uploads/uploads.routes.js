@@ -7,8 +7,15 @@ import * as controller from './uploads.controller.js';
 // Content type and size are checked by the service (onboarding.service.checkDocument) so the errors carry clear codes:
 // UNSUPPORTED_FILE_TYPE, FILE_TOO_LARGE, INVALID_DOCUMENT_TYPE.
 const documentType = z.string().regex(/^[a-z][a-z0-9_]{1,79}$/, 'Unknown document type');
-const fileFields = { documentType, contentType: z.string().trim().toLowerCase().max(100), sizeBytes: z.number().int().positive(), fileName: text(200) };
-export const presignBody = z.object({ purpose: z.literal('business_document'), businessId: id.optional(), ...fileFields }).strict();
+const fileFields = {
+  documentType,
+  contentType: z.string().trim().toLowerCase().max(100),
+  sizeBytes: z.number().int().positive(),
+  fileName: text(200),
+};
+const presignBody = z
+  .object({ purpose: z.literal('business_document'), businessId: id.optional(), ...fileFields })
+  .strict();
 /** POST /businesses/:id/documents (attach an uploaded file). */
 export const documentBody = z.object({ ...fileFields, key: z.string().min(1).max(500) }).strict();
 export const uploadRoutes = Router();

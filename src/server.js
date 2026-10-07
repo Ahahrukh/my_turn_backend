@@ -8,13 +8,22 @@ await connectDatabase();
 const app = createApp();
 const server = app.listen(env.PORT, () => logger.info({ port: env.PORT }, 'API listening'));
 // Pick up webhook events left pending or failed by an earlier run (the notification worker keeps retrying them).
-retryPendingWebhooks(app.locals.gateway).catch(error => logger.error({ code: error?.code }, 'Webhook retry at start failed'));
+retryPendingWebhooks(app.locals.gateway).catch((error) =>
+  logger.error({ code: error?.code }, 'Webhook retry at start failed'),
+);
 let stopping = false;
 async function shutdown(signal) {
   if (stopping) return;
-  stopping = true; logger.info({ signal }, 'Shutting down');
-  const timer = setTimeout(() => process.exit(1), 10000); timer.unref();
-  server.close(async () => { await webhooksSettled(); await mongoose.disconnect(); clearTimeout(timer); process.exit(0); });
+  stopping = true;
+  logger.info({ signal }, 'Shutting down');
+  const timer = setTimeout(() => process.exit(1), 10000);
+  timer.unref();
+  server.close(async () => {
+    await webhooksSettled();
+    await mongoose.disconnect();
+    clearTimeout(timer);
+    process.exit(0);
+  });
 }
 process.on('SIGTERM', () => shutdown('SIGTERM'));
 process.on('SIGINT', () => shutdown('SIGINT'));

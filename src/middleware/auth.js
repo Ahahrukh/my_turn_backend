@@ -7,9 +7,17 @@ export async function authenticate(req, _res, next) {
   const token = req.headers.authorization?.match(/^Bearer (\S+)$/)?.[1];
   ensure(token, 401, 'UNAUTHENTICATED', 'Bearer access token required');
   let payload;
-  try { payload = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'], issuer: 'my-turn', audience: 'my-turn-api' }); }
-  catch { throw new ApiError(401, 'INVALID_TOKEN', 'Access token is invalid or expired'); }
-  ensure(typeof payload.sub === 'string' && /^[a-f\d]{24}$/i.test(payload.sub), 401, 'INVALID_TOKEN', 'Invalid subject');
+  try {
+    payload = jwt.verify(token, env.JWT_SECRET, { algorithms: ['HS256'], issuer: 'my-turn', audience: 'my-turn-api' });
+  } catch {
+    throw new ApiError(401, 'INVALID_TOKEN', 'Access token is invalid or expired');
+  }
+  ensure(
+    typeof payload.sub === 'string' && /^[a-f\d]{24}$/i.test(payload.sub),
+    401,
+    'INVALID_TOKEN',
+    'Invalid subject',
+  );
   const user = await User.findById(payload.sub);
   ensure(user?.active && payload.version === user.sessionVersion, 401, 'INVALID_TOKEN', 'Session is no longer active');
   req.user = user;
@@ -17,9 +25,11 @@ export async function authenticate(req, _res, next) {
   req.permissions = grantedPermissions(roles); // customer/business roles never grant admin permissions
   next();
 }
-export const permit = permission => (req, _res, next) => {
-  ensure(req.permissions.has(permission), 403, 'FORBIDDEN', 'Permission required'); next();
+export const permit = (permission) => (req, _res, next) => {
+  ensure(req.permissions.has(permission), 403, 'FORBIDDEN', 'Permission required');
+  next();
 };
 export const profileRequired = (req, _res, next) => {
-  ensure(req.user.profileCompleted, 403, 'PROFILE_INCOMPLETE', 'Complete your profile first'); next();
+  ensure(req.user.profileCompleted, 403, 'PROFILE_INCOMPLETE', 'Complete your profile first');
+  next();
 };
