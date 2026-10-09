@@ -1,13 +1,15 @@
 // Database helpers shared by the queue services (booking, customer, queue-actions, business-reads, views):
 // the day's live tokens, notifications and turn alerts, the per-business serialized queue change, token lookup and
-// state changes, and choosing a free time slot. Pure rules (no database) live in queue.logic.js.
+// state changes, the customer booking rules, choosing a free time slot and moving a token to another slot. Pure rules
+// (no database) live in queue.logic.js.
 import { Provider, Token, User, Notification } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
+import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { toMinutes, zonedDate } from '../../common/time.js';
-import { timezoneOf } from '../businesses/hours.js';
-import { allSlots } from '../businesses/slots.js';
+import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
+import { allSlots, availabilityFor } from '../businesses/slots.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
@@ -137,6 +139,53 @@ export const hasActiveToken = (businessId, userId, day, session, exceptId) =>
     ...(exceptId ? { _id: { $ne: exceptId } } : {}),
   }).session(session || null);
 export const alreadyActive = () => new ApiError(409, 'TOKEN_ALREADY_ACTIVE', 'You already have a token here today.');
+export const ensureAcceptingTokens = (business) =>
+  ensure(
+    business.isAcceptingTokens !== false,
+    409,
+    'NOT_ACCEPTING_TOKENS',
+    'This business is not accepting tokens right now.',
+  );
+const notAvailable = () =>
+  new ApiError(
+    409,
+    'NOT_AVAILABLE',
+    'This business is not available right now. Please try again later or book for another day.',
+  );
+/**
+ * The day rules for a customer's token of `type` on `day` (Join Queue / Book Appointment and the customer's slot
+ * change). Queue tokens are for today only, while the queue is not paused; appointments are for today … today + 2.
+ * Either needs an open day, and today also needs the business to be available now (switched on, inside a session, not
+ * paused: hours.availabilityNow). The caller checks isAcceptingTokens first (ensureAcceptingTokens).
+ */
+export function checkBookingDay(business, type, day) {
+  const today = todayOf(business);
+  if (type === 'queue') {
+    ensure(day === today, 422, 'INVALID_DAY', 'Queue tokens are for today. To come another day, book an appointment.');
+    ensure(
+      !business.isPaused,
+      409,
+      'QUEUE_PAUSED',
+      'The queue is paused right now. Please try again in a little while.',
+    );
+    ensure(isOpenDayFor(business, today), 409, 'BUSINESS_CLOSED', 'This business is closed today.');
+    if (!availabilityNow(business).availableNow) throw notAvailable();
+    return;
+  }
+  ensure(
+    bookableDays(business).includes(day),
+    422,
+    'INVALID_DAY',
+    'Appointments can be booked for today and the next two days.',
+  );
+  ensure(
+    isOpenDayFor(business, day),
+    409,
+    'BUSINESS_CLOSED',
+    'This business is closed on that date. Please pick another day.',
+  );
+  if (day === today && !availabilityNow(business).availableNow) throw notAvailable();
+}
 
 // ---------- Time slots ----------
 /** 409 with the day's fresh availability, so the client can show the new next slots straight away. */
@@ -173,3 +222,60 @@ export function pickSlot(availability, requested) {
 /** A duplicate-key error on the unique {business, slotStart} index of active tokens. */
 export const isSlotClash = (error) =>
   error?.code === 11000 && (error.keyPattern?.slotStart || /slotStart/.test(error.message ?? ''));
+
+// ---------- Moving a token to another slot ----------
+const sameSlotError = () => new ApiError(409, 'SAME_SLOT', 'This is already your slot.');
+/**
+ * Moves a token to a free slot of `input.day` (`slotStart` or `slot`, else the day's earliest free slot) in a queue
+ * change; the business's reschedule and the customer's slot change both use it.
+ *   check(business, token, session)          access, status and day rules, run before a slot is picked
+ *   update(token, { business, slot, moved }) sets the new status (`moved` = another day); returns the notifications
+ * The token's own slot does not count as booked; with `refuseSameSlot` keeping it is 409 SAME_SLOT. The holder may not
+ * have another active token that day (TOKEN_ALREADY_ACTIVE). Another day means a number from that day's sequence, and
+ * the code is kept unless that day already uses it. A clash on the slot index is SLOT_TAKEN with fresh availability.
+ */
+export async function moveToken(tokenId, input, { check, update, refuseSameSlot = false }) {
+  const found = await findToken(tokenId);
+  const counterKey = await prepareTokenCounter(found.business, input.day);
+  try {
+    return await queueChange(found.business, async (business, session) => {
+      const token = await findToken(tokenId, session);
+      await check(business, token, session);
+      const requested = requestedStart(business, input.day, input.slotStart ?? input.slot);
+      const isCurrent = (start) => start != null && token.slotStart?.getTime() === start;
+      if (refuseSameSlot && isCurrent(requested)) throw sameSlotError();
+      const slot = pickSlot(await availabilityFor(business, input.day, { session, exceptId: token._id }), requested);
+      if (refuseSameSlot && isCurrent(slot.startAt.getTime())) throw sameSlotError();
+      if (token.user && (await hasActiveToken(business._id, token.user, input.day, session, token._id)))
+        throw alreadyActive();
+      const moved = input.day !== token.serviceDay;
+      const tokenNumber = moved ? await nextSequence(counterKey, { session }) : token.tokenNumber;
+      const tokenCode = moved
+        ? await freeTokenCode(business._id, input.day, session, token.tokenCode)
+        : token.tokenCode;
+      Object.assign(token, {
+        serviceDay: input.day,
+        slot: slot.start,
+        slotStart: slot.startAt,
+        slotEnd: slot.endAt,
+        tokenNumber,
+        tokenCode,
+        rescheduledAt: new Date(),
+        alertSentAt: undefined,
+      });
+      const notices = update(token, { business, slot, moved });
+      await token.save({ session });
+      await notify(notices, session);
+      return token;
+    });
+  } catch (error) {
+    if (isSlotClash(error))
+      throw slotError(
+        'SLOT_TAKEN',
+        'That time slot has just been booked. Please pick another one.',
+        await availabilityFor(await approvedBusiness(found.business), input.day),
+      );
+    if (error.code === 11000) throw alreadyActive();
+    throw error;
+  }
+}

@@ -2,19 +2,21 @@
 // Each token takes a 10-minute time slot of the day (businesses/slots.js), a per-day number and a random token code.
 import { ProviderType, Token } from '../../models/index.js';
 import { transaction } from '../../config/database.js';
-import { ApiError, ensure } from '../../common/errors.js';
+import { ensure } from '../../common/errors.js';
 import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { sameId } from '../../common/ids.js';
 import { localNow } from '../../common/time.js';
 import { requireMembership } from '../billing/billing.service.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
-import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
+import { bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
 import { availabilityFor } from '../businesses/slots.js';
 import { ACTIVE_STATUSES, displayCode, todayOf } from './queue.logic.js';
 import {
   MANAGE,
   alreadyActive,
   approvedBusiness,
+  checkBookingDay,
+  ensureAcceptingTokens,
   freeTokenCode,
   hasActiveToken,
   isSlotClash,
@@ -85,51 +87,21 @@ async function bookSlot(business, day, requested, counterKey, fields, after) {
     }
   }
 }
-const notAvailable = () =>
-  new ApiError(
-    409,
-    'NOT_AVAILABLE',
-    'This business is not available right now. Please try again later or book for another day.',
-  );
 /**
- * Chooses the service day and checks the business rules for a customer booking. Booking for today needs the business
- * to be available now (switched on, inside a session, not paused: hours.availabilityNow); later days only need an
- * open day.
+ * Chooses the service day and checks the business rules for a customer booking (queue.shared.checkBookingDay, also
+ * used by the customer's slot change). Booking for today needs the business to be available now (switched on, inside
+ * a session, not paused: hours.availabilityNow); later days only need an open day.
  */
 function bookingDay(business, input) {
-  ensure(
-    business.isAcceptingTokens !== false,
-    409,
-    'NOT_ACCEPTING_TOKENS',
-    'This business is not accepting tokens right now.',
-  );
-  const today = todayOf(business);
+  ensureAcceptingTokens(business);
   if (input.type === 'queue') {
-    ensure(
-      !business.isPaused,
-      409,
-      'QUEUE_PAUSED',
-      'The queue is paused right now. Please try again in a little while.',
-    );
-    ensure(isOpenDayFor(business, today), 409, 'BUSINESS_CLOSED', 'This business is closed today.');
-    if (!availabilityNow(business).availableNow) throw notAvailable();
+    const today = todayOf(business);
+    checkBookingDay(business, 'queue', today);
     return { serviceDay: today, status: 'waiting' };
   }
   const day = input.day ?? dayOfStart(business, input.slotStart);
   ensure(day, 422, 'DAY_REQUIRED', 'Choose a day for the appointment.');
-  ensure(
-    bookableDays(business).includes(day),
-    422,
-    'INVALID_DAY',
-    'Appointments can be booked for today and the next two days.',
-  );
-  ensure(
-    isOpenDayFor(business, day),
-    409,
-    'BUSINESS_CLOSED',
-    'This business is closed on that date. Please pick another day.',
-  );
-  if (day === today && !availabilityNow(business).availableNow) throw notAvailable();
+  checkBookingDay(business, 'appointment', day);
   return { serviceDay: day, status: 'pending' };
 }
 /** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */

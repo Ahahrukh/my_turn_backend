@@ -1,12 +1,23 @@
-// The customer's side of a token: My Bookings (mine), token detail with a travel refresh, cancel, and "I have reached"
-// (arrive, which the business can also use as Mark Arrived).
+// The customer's side of a token: My Bookings (mine), token detail with a travel refresh, cancel, change slot, and
+// "I have reached" (arrive, which the business can also use as Mark Arrived).
 import { Provider, Token } from '../../models/index.js';
 import { ensure } from '../../common/errors.js';
 import { sameId } from '../../common/ids.js';
 import { addDays, localNow, now as clockNow } from '../../common/time.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { displayCode, todayOf } from './queue.logic.js';
-import { MANAGE, READ, findToken, invalidState, notify, queueChange, setStatus } from './queue.shared.js';
+import {
+  MANAGE,
+  READ,
+  checkBookingDay,
+  ensureAcceptingTokens,
+  findToken,
+  invalidState,
+  moveToken,
+  notify,
+  queueChange,
+  setStatus,
+} from './queue.shared.js';
 import { view, views } from './queue.views.js';
 
 // ---------- Travel refresh ----------
@@ -84,6 +95,61 @@ export async function detail(user, tokenId, near, travel) {
 }
 
 // ---------- Actions ----------
+/** Whether `user` is the customer who holds the token (404 NOT_FOUND when there is no such token). */
+export const isOwnToken = async (user, tokenId) => sameId((await findToken(tokenId)).user, user._id);
+/** Statuses the customer can still cancel or move (not once called). */
+const OPEN_STATUSES = ['pending', 'waiting', 'confirmed', 'arrived'];
+/**
+ * Change slot (POST /tokens/:id/reschedule by the token's customer), with the booking rules of Join Queue / Book
+ * Appointment for the new day. A queue token moves to another free slot today and keeps its status (an arrived customer
+ * is already there). An appointment goes back to `pending`, since the business confirmed the old time, not this one;
+ * an arrived customer moved within the same day stays arrived. The owner is notified.
+ */
+export async function changeSlot(user, tokenId, input) {
+  const token = await moveToken(tokenId, input, {
+    refuseSameSlot: true,
+    check: (business, token) => {
+      ensure(
+        sameId(token.user, user._id),
+        403,
+        'FORBIDDEN',
+        'Only the customer who booked this token can change its slot',
+      );
+      if (token.status === 'called') throw invalidState('You are already being served.');
+      // A token from an earlier day that was never served (isExpired) is history, like a finished one.
+      if (!OPEN_STATUSES.includes(token.status) || token.serviceDay < todayOf(business))
+        throw invalidState('This booking can no longer be changed.');
+      ensure(business.status === 'approved', 404, 'BUSINESS_UNAVAILABLE', 'This business is not taking tokens');
+      ensureAcceptingTokens(business);
+      checkBookingDay(business, token.type, input.day);
+    },
+    update: (token, { business, slot, moved }) => {
+      const name = token.customerName || 'A customer';
+      if (token.type === 'queue')
+        return [
+          {
+            user: business.owner,
+            type: 'queue',
+            title: 'Slot changed',
+            message: `${name} moved token ${displayCode(token)} to ${slot.start}.`,
+            resourceId: token._id,
+          },
+        ];
+      if (token.status !== 'arrived' || moved)
+        setStatus(token, 'pending', { confirmedAt: undefined, arrivedAt: undefined });
+      return [
+        {
+          user: business.owner,
+          type: 'booking',
+          title: 'Appointment moved',
+          message: `${name} moved token ${displayCode(token)} to ${token.serviceDay} at ${slot.start}. Please confirm the new time.`,
+          resourceId: token._id,
+        },
+      ];
+    },
+  });
+  return view(token);
+}
 export async function cancel(user, tokenId, { reason } = {}) {
   const found = await findToken(tokenId);
   ensure(sameId(found.user, user._id), 403, 'FORBIDDEN', 'Only the customer who booked this token can cancel it');
@@ -91,8 +157,7 @@ export async function cancel(user, tokenId, { reason } = {}) {
   const token = await queueChange(found.business, async (business, session) => {
     const token = await findToken(tokenId, session);
     if (token.status === 'called') throw invalidState('You are already being served.');
-    if (!['pending', 'waiting', 'confirmed', 'arrived'].includes(token.status))
-      throw invalidState('This token can no longer be cancelled.');
+    if (!OPEN_STATUSES.includes(token.status)) throw invalidState('This token can no longer be cancelled.');
     setStatus(token, 'cancelled', { cancelledAt: new Date(), cancelledBy: user._id, cancellationReason: reason });
     await token.save({ session });
     await notify(

@@ -399,6 +399,8 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 | `pending` | confirm (business) | `confirmed` | booking "Appointment confirmed" |
 | `pending` | reject (business) | `cancelled` | booking "Appointment declined" |
 | `pending`, `confirmed` | reschedule (business) | `confirmed` | booking "Appointment rescheduled" |
+| `waiting`, `arrived` (queue token, today) | change slot (customer, same route) | unchanged (`waiting` / `arrived`) | owner: queue "Slot changed" |
+| `pending`, `confirmed`, `arrived` (appointment) | change slot (customer, same route) | `pending` (`arrived` stays `arrived` when moved within the same day) | owner: booking "Appointment moved" |
 | `waiting`, `confirmed` (today) | arrive (customer: "I have reached"; or business: Mark Arrived) | `arrived` | customer action only → owner: queue "Customer has arrived" |
 | first in line | Call Next (business) | `called` | turn "It's your turn now" |
 | `waiting`, `confirmed`, `arrived`, `skipped`, `called` (today) | call (business: Call / Recall) | `called` | turn "It's your turn now" (from `skipped`: "You are being called again") |
@@ -494,6 +496,30 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 
 **POST `/tokens/:tokenId/cancel`**: `{ "reason": "optional" }`. Own token only (`403 FORBIDDEN`); `409 INVALID_STATE` once called ("You are already being served.") or finished. Cancelling frees the day, so the customer may book again (new number).
 
+**POST `/tokens/:tokenId/reschedule` (Change slot, by the token's own customer)**: same route and body as the business's reschedule (3.2): `{ "day": "2026-10-05", "slotStart": "11:30" }` (`day` required; `slotStart` "HH:MM" or ISO, or the older `slot`; leave both out for the day's earliest free slot). When the caller is the token's customer it is a slot change and returns the **customer** token view (like cancel); anyone else goes through the business reschedule (owner or staff; other accounts `403 FORBIDDEN`).
+
+- **Who and when:** own token only, while `pending`, `waiting`, `confirmed` or `arrived` and its day has not passed. The business must be approved and taking tokens.
+- **Day rules (as for booking):** a queue token (`type: queue`) stays on **today**, and needs the queue not paused, an open day and `availableNow`; an appointment can move to today … today + 2 (an open day; today also needs `availableNow`).
+- **The new slot:** any free slot of that day (the token's own slot does not count as booked); its current slot is `409 SAME_SLOT`. Slot errors carry `details.availability` as for booking. The customer may not already hold another active token at this business that day.
+- **After the change:** a queue token keeps its status (`waiting`, or `arrived`: same day, already there). An appointment goes back to `pending` (`confirmedAt` cleared) for the business to confirm the new time; an `arrived` appointment moved within the same day stays `arrived`, moved to another day it is `pending` with `arrivedAt` cleared. `rescheduledAt` is set and the turn alert is re-armed (`alertSentAt` cleared). Another day gives a number from that day's sequence and keeps the `tokenCode` unless that day uses it.
+- **Notification to the owner** (not the customer): appointment → `booking` "Appointment moved" ("Asha moved token TKN910MT to 2026-10-06 at 11:30. Please confirm the new time."); queue token → `queue` "Slot changed" ("Asha moved token TKN910MT to 11:30."). Times are the slot's `"HH:MM"`, as in the other queue notifications.
+
+| status | code | message |
+|---|---|---|
+| 403 | `FORBIDDEN` | another customer's token (from the business access check) |
+| 404 | `BUSINESS_UNAVAILABLE` | This business is not taking tokens (not approved) |
+| 409 | `INVALID_STATE` | You are already being served. (`called`) / This booking can no longer be changed. (finished, cancelled, or its day has passed) |
+| 409 | `NOT_ACCEPTING_TOKENS` | This business is not accepting tokens right now. |
+| 422 | `INVALID_DAY` | Queue tokens are for today. To come another day, book an appointment. / Appointments can be booked for today and the next two days. |
+| 409 | `QUEUE_PAUSED` | The queue is paused right now. Please try again in a little while. (queue tokens) |
+| 409 | `BUSINESS_CLOSED` | This business is closed today. / This business is closed on that date. Please pick another day. |
+| 409 | `NOT_AVAILABLE` | This business is not available right now. Please try again later or book for another day. (a move to today) |
+| 409 | `SAME_SLOT` | This is already your slot. |
+| 409 | `SLOT_TAKEN` | That time slot has just been booked. Please pick another free slot. (a concurrent clash: "…Please pick another one."); `details.availability` |
+| 409 | `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` | as for booking; `details.availability` |
+| 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (another active token that day) |
+| 409 | `TOKEN_CODES_EXHAUSTED` | another day with all 1000 codes used |
+
 **POST `/tokens/:tokenId/arrive`**: "I have reached" by the customer (notifies the owner) — or Mark Arrived when called by the owner/staff. Today's `waiting`/`confirmed` tokens only (`pending` → `409 INVALID_STATE` "The business has not confirmed this appointment yet.").
 
 **GET `/businesses/:businessId/queue`** — queue stats, cheap enough to poll every 10–15 s (there is no push stream; poll while the screen is visible and refetch after each action):
@@ -529,7 +555,7 @@ Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 P
 
 **POST `/tokens/:tokenId/call`** (Call / Recall), **`/complete`**, **`/skip`**, **`/no-show`**, **`/confirm`**, **`/reject`** — no body; each returns the token (business view). Rules in the transition table.
 
-**POST `/tokens/:tokenId/reschedule`**: `{ "day": "2026-10-06", "slot": "11:30" }` (or `slotStart`; leave both out for the day's earliest free slot) for `pending`/`confirmed` appointments; any free slot of the new day (the token's own slot does not count as booked; availability is not required). Moving to another day gives the token a number from that day's sequence and keeps its `tokenCode` unless that day already uses it (then a new one).
+**POST `/tokens/:tokenId/reschedule`**: `{ "day": "2026-10-06", "slot": "11:30" }` (or `slotStart`; leave both out for the day's earliest free slot) for `pending`/`confirmed` appointments; any free slot of the new day (the token's own slot does not count as booked; availability is not required). The token is then `confirmed` and the customer gets booking "Appointment rescheduled"; the business view is returned. Moving to another day gives the token a number from that day's sequence and keeps its `tokenCode` unless that day already uses it (then a new one). Errors: `409 INVALID_STATE` ("Only pending or confirmed appointments can be rescheduled."), `422 INVALID_DAY` ("Appointments can be moved to today or the next two days."), `409 BUSINESS_CLOSED`, the slot errors with `details.availability`, `409 TOKEN_ALREADY_ACTIVE`. When the caller is the token's **own customer**, the same route is the customer's Change slot instead (3.1).
 
 **POST `/businesses/:businessId/broadcast`**: `{ "message": "Running 20 minutes late" }` (3–500 characters) → `{ "sent": 2 }`. One `broadcast` notification (title = business name) per registered customer holding an active token today; `resourceId` is their token id.
 
@@ -848,7 +874,7 @@ Provider type must exist. Shared provider onboarding currently requires certific
 
 **GET `/notifications`**: paginated own in-app notifications, newest first. Optional filters: `unreadOnly=true`, `type` (e.g. `broadcast`), `resourceId` (e.g. a token id: the Live Queue screen shows the latest `broadcast` notifications for its token).
 
-Queue notification types (`resourceId` = token id): `booking` (You joined the queue, Booking requested, New appointment request, Appointment confirmed / declined / rescheduled), `turn` (It's your turn now, You are being called again, It's almost your turn), `queue` (Your token was skipped, Marked as no-show; to owners: Customer has arrived, Token cancelled), `broadcast` (title = business name). Open the Turn Alert sheet for `turn` notifications; route others to the token's Live Queue.
+Queue notification types (`resourceId` = token id): `booking` (You joined the queue, Booking requested, Appointment confirmed / declined / rescheduled; to owners: New appointment request, Appointment moved — a customer changed an appointment's slot and it waits for confirmation again), `turn` (It's your turn now, You are being called again, It's almost your turn), `queue` (Your token was skipped, Marked as no-show; to owners: Customer has arrived, Token cancelled, Slot changed — a customer moved a queue token to another slot today), `broadcast` (title = business name). Open the Turn Alert sheet for `turn` notifications; route others to the token's Live Queue.
 
 **PATCH `/notifications/:notificationId/read`**: mark an owned notification read. Other accounts' IDs return 404. Clients refresh on open and rely on push (section 11) for new ones.
 

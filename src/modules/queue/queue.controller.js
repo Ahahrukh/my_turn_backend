@@ -22,5 +22,12 @@ export const detail = handle((req) =>
 export const cancel = handle((req) => service.cancel(req.user, req.params.tokenId, req.input.body));
 export const arrive = handle((req) => service.arrive(req.user, req.params.tokenId));
 export const call = handle((req) => service.call(req.user, req.params.tokenId));
-export const reschedule = handle((req) => service.reschedule(req.user, req.params.tokenId, req.input.body));
+// The token's own customer changes its slot (customer view); anyone else is the business's reschedule (owner or staff).
+export const reschedule = handle(async (req) =>
+  ((await service.isOwnToken(req.user, req.params.tokenId)) ? service.changeSlot : service.reschedule)(
+    req.user,
+    req.params.tokenId,
+    req.input.body,
+  ),
+);
 export const act = (action) => handle((req) => service.act(req.user, req.params.tokenId, action));

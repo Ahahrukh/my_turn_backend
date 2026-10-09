@@ -3,27 +3,18 @@
 // goes through queueChange, which serializes it per business and sends the "almost your turn" alerts.
 import { Provider, Token } from '../../models/index.js';
 import { ensure } from '../../common/errors.js';
-import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { bookableDays, isOpenDayFor } from '../businesses/hours.js';
-import { availabilityFor } from '../businesses/slots.js';
 import { displayCode, queueOrder, todayOf } from './queue.logic.js';
 import {
   MANAGE,
-  alreadyActive,
-  approvedBusiness,
   findToken,
-  freeTokenCode,
-  hasActiveToken,
   invalidState,
-  isSlotClash,
   liveTokens,
+  moveToken,
   notify,
-  pickSlot,
   queueChange,
-  requestedStart,
   setStatus,
-  slotError,
 } from './queue.shared.js';
 import { queueStats, view } from './queue.views.js';
 
@@ -171,14 +162,14 @@ export async function call(user, tokenId) {
   });
   return view(token, { forBusiness: true });
 }
-/** Moves a pending or confirmed appointment to a free slot of another (or the same) bookable day; it is then confirmed. */
+/**
+ * Moves a pending or confirmed appointment to a free slot of another (or the same) bookable day; it is then confirmed.
+ * Availability is not required. The slot move itself (numbering, code, clashes) is queue.shared.moveToken.
+ */
 export async function reschedule(user, tokenId, input) {
-  const found = await findToken(tokenId);
-  const counterKey = await prepareTokenCounter(found.business, input.day);
-  try {
-    const token = await queueChange(found.business, async (business, session) => {
+  const token = await moveToken(tokenId, input, {
+    check: async (business, token, session) => {
       await requireProviderAccess(user, business._id, MANAGE, session);
-      const token = await findToken(tokenId, session);
       if (!['pending', 'confirmed'].includes(token.status) || token.type !== 'appointment')
         throw invalidState('Only pending or confirmed appointments can be rescheduled.');
       ensure(
@@ -193,56 +184,21 @@ export async function reschedule(user, tokenId, input) {
         'BUSINESS_CLOSED',
         'This business is closed on that date. Please pick another day.',
       );
-      // The new time must be a free slot of that day (the token's own slot does not count as booked).
-      const slot = pickSlot(
-        await availabilityFor(business, input.day, { session, exceptId: token._id }),
-        requestedStart(business, input.day, input.slotStart ?? input.slot),
-      );
-      if (token.user && (await hasActiveToken(business._id, token.user, input.day, session, token._id)))
-        throw alreadyActive();
-      // A different day means a number from that day's sequence, and the code is kept unless that day already uses it.
-      const moved = input.day !== token.serviceDay;
-      const tokenNumber = moved ? await nextSequence(counterKey, { session }) : token.tokenNumber;
-      const tokenCode = moved
-        ? await freeTokenCode(business._id, input.day, session, token.tokenCode)
-        : token.tokenCode;
-      setStatus(token, 'confirmed', {
-        serviceDay: input.day,
-        slot: slot.start,
-        slotStart: slot.startAt,
-        slotEnd: slot.endAt,
-        tokenNumber,
-        tokenCode,
-        rescheduledAt: new Date(),
-        confirmedAt: token.confirmedAt ?? new Date(),
-        alertSentAt: undefined,
-      });
-      await token.save({ session });
-      await notify(
-        [
-          {
-            user: token.user,
-            type: 'booking',
-            title: 'Appointment rescheduled',
-            message: `Your appointment at ${business.name} has moved to ${input.day} at ${slot.start}. Your token is ${displayCode(token)}.`,
-            resourceId: token._id,
-          },
-        ],
-        session,
-      );
-      return token;
-    });
-    return view(token, { forBusiness: true });
-  } catch (error) {
-    if (isSlotClash(error))
-      throw slotError(
-        'SLOT_TAKEN',
-        'That time slot has just been booked. Please pick another one.',
-        await availabilityFor(await approvedBusiness(found.business), input.day),
-      );
-    if (error.code === 11000) throw alreadyActive();
-    throw error;
-  }
+    },
+    update: (token, { business, slot }) => {
+      setStatus(token, 'confirmed', { confirmedAt: token.confirmedAt ?? new Date() });
+      return [
+        {
+          user: token.user,
+          type: 'booking',
+          title: 'Appointment rescheduled',
+          message: `Your appointment at ${business.name} has moved to ${token.serviceDay} at ${slot.start}. Your token is ${displayCode(token)}.`,
+          resourceId: token._id,
+        },
+      ];
+    },
+  });
+  return view(token, { forBusiness: true });
 }
 export async function pause(user, businessId, { paused }) {
   await requireProviderAccess(user, businessId, MANAGE);
