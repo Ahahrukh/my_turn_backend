@@ -15,6 +15,7 @@ export { Slot } from './slot.js';
 export { Questionnaire } from './questionnaire.js';
 export { Appointment } from './appointment.js';
 export { Token, TOKEN_STATUSES } from './token.js';
+export { TurnOffer, TURN_OFFER_STATUSES, TURN_OFFER_END_REASONS } from './turn-offer.js';
 export { Counter } from './counter.js';
 export { OtpChallenge, OTP_PURPOSES } from './otp-challenge.js';
 export { Plan } from './plan.js';

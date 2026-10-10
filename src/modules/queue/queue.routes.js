@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { z } from 'zod';
 import { authenticate } from '../../middleware/auth.js';
-import { validate, params, text, pagination, mobile, day, time, dateTime, coordinates } from '../../common/http.js';
+import { validate, params, text, pagination, mobile, day, time, dateTime, coordinates, id } from '../../common/http.js';
 import { TOKEN_STATUSES } from '../../models/index.js';
 import { TOKEN_CODE_PATTERN } from './queue.logic.js';
 import * as controller from './queue.controller.js';
@@ -17,6 +17,8 @@ const statusList = z
 // Business-scoped queue routes, mounted by businessRoutes (already authenticated).
 export const businessQueueRoutes = Router();
 // A time slot is "HH:MM" (business-local, on the token's day) or an ISO date-time; leaving it out takes the next slot.
+// Queue tokens (`type: 'queue'`) are placed by the server: older app versions still send slotStart / slot, which are
+// accepted and ignored.
 const slotStart = z.union([time, dateTime]);
 const bothOrNeither = { message: 'Send both latitude and longitude, or neither', path: ['latitude'] };
 // The customer's current location (travel time to the business): JSON numbers in a body, strings in a query.
@@ -73,6 +75,13 @@ businessQueueRoutes.get(
   controller.listForBusiness,
 );
 businessQueueRoutes.get('/:businessId/queue', params('businessId'), controller.queue);
+// What Join Queue would give the caller now (travel from latitude/longitude, else the profile location).
+businessQueueRoutes.get(
+  '/:businessId/queue/estimate',
+  params('businessId'),
+  validate(nearQuery(z.object({})), 'query'),
+  controller.estimate,
+);
 businessQueueRoutes.post('/:businessId/queue/next', params('businessId'), controller.next);
 businessQueueRoutes.post(
   '/:businessId/queue/pause',
@@ -135,6 +144,16 @@ tokenRoutes.post(
 );
 tokenRoutes.post('/:tokenId/arrive', params('tokenId'), controller.arrive);
 tokenRoutes.post('/:tokenId/call', params('tokenId'), controller.call);
+// Running late (the token's customer) and the turn offer it starts (the offered token's customer answers).
+tokenRoutes.post('/:tokenId/late', params('tokenId'), controller.late);
+tokenRoutes.post('/:tokenId/offer/accept', params('tokenId'), controller.acceptOffer);
+tokenRoutes.post('/:tokenId/offer/decline', params('tokenId'), controller.declineOffer);
+tokenRoutes.post(
+  '/:tokenId/give-turn',
+  params('tokenId'),
+  validate(z.object({ toTokenId: id }).strict()),
+  controller.giveTurn,
+);
 tokenRoutes.post(
   '/:tokenId/reschedule',
   params('tokenId'),

@@ -110,7 +110,7 @@ export const offeredSlots = (availability) =>
     .filter((slot) => slot.status === 'free')
     .map(plain);
 /** Compact form for business lists and cards: "Next 11:10 · 26 left today". */
-const summaryOf = (a) => ({
+export const summaryOf = (a) => ({
   date: a.date,
   lastBooked: a.lastBooked,
   nextSlot: a.next[0] ?? null,
@@ -137,8 +137,8 @@ function bookingsFor(businessId, date, { session, exceptId } = {}) {
 export async function availabilityFor(business, date, options) {
   return computeAvailability(business, date, await bookingsFor(business._id, date, options));
 }
-/** Today's availability summary for many businesses with one query: Map of business id → summaryOf(...). */
-export async function todaySummaries(businesses) {
+/** Today's full availability (computeAvailability) for many businesses with one query: Map of business id → it. */
+export async function todayAvailabilities(businesses) {
   if (!businesses.length) return new Map();
   const at = clockNow();
   const days = new Map(businesses.map((b) => [String(b._id), localNow(timezoneOf(b), at).day]));
@@ -155,13 +155,11 @@ export async function todaySummaries(businesses) {
         day = days.get(id);
       return [
         id,
-        summaryOf(
-          computeAvailability(
-            b,
-            day,
-            rows.filter((r) => String(r.business) === id && r.serviceDay === day),
-            at,
-          ),
+        computeAvailability(
+          b,
+          day,
+          rows.filter((r) => String(r.business) === id && r.serviceDay === day),
+          at,
         ),
       ];
     }),

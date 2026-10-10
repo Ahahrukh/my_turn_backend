@@ -1,20 +1,26 @@
-// Running the queue (owner or staff with queue.manage): Call Next, call / recall, the token transitions (complete,
-// skip, no-show, confirm, reject), reschedule, pause, the availability switch and broadcasts. Every change to the line
-// goes through queueChange, which serializes it per business and sends the "almost your turn" alerts.
+// Running the queue (owner or staff with queue.manage): Call Next, call / recall, give a turn to another customer, the
+// token transitions (complete, skip, no-show, confirm, reject), reschedule, pause, the availability switch and
+// broadcasts. Every change to the line goes through queueChange, which serializes it per business and sends the
+// "almost your turn" alerts.
 import { Provider, Token } from '../../models/index.js';
-import { ensure } from '../../common/errors.js';
+import { ApiError, ensure } from '../../common/errors.js';
+import { sameId } from '../../common/ids.js';
+import { now as clockNow } from '../../common/time.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { bookableDays, isOpenDayFor } from '../businesses/hours.js';
-import { displayCode, queueOrder, todayOf } from './queue.logic.js';
+import { WAITING_STATUSES, clockLabel, displayCode, queueOrder, todayOf } from './queue.logic.js';
 import {
   MANAGE,
+  endOpenOffer,
   findToken,
   invalidState,
   liveTokens,
   moveToken,
   notify,
+  openOfferOf,
   queueChange,
   setStatus,
+  swapSlots,
 } from './queue.shared.js';
 import { queueStats, view } from './queue.views.js';
 
@@ -76,16 +82,21 @@ export async function act(user, tokenId, action) {
       ...(action === 'reject' ? { cancelledBy: user._id, cancellationReason: 'Declined by the business' } : {}),
     });
     await token.save({ session });
+    if (action === 'skip' || action === 'no-show') await endOpenOffer(token._id, 'cancelled', session);
     if (rule.notice)
       await notify([{ user: token.user, resourceId: token._id, ...rule.notice(token, business) }], session);
     return token;
   });
   return view(token, { forBusiness: true });
 }
-/** Ends the current service (auto-complete), then calls `token`: it becomes today's current token. */
+/**
+ * Ends the current service (auto-complete), then calls `token`: it becomes today's current token. A running-late
+ * customer who is called after all ends their open turn offer (`arrived`).
+ */
 async function callToken(business, token, session) {
   const now = new Date();
   const recalled = token.status === 'skipped';
+  await endOpenOffer(token._id, 'arrived', session);
   await Token.updateMany(
     { business: business._id, serviceDay: token.serviceDay, status: 'called', _id: { $ne: token._id } },
     { $set: { status: 'completed', active: false, completedAt: now } },
@@ -118,7 +129,37 @@ async function callToken(business, token, session) {
     session,
   );
 }
-/** Call Next: completes whoever is being served, then calls the first in line (arrived first, then by number). */
+/**
+ * Gives `from`'s turn (the customer being called or first in line) to `to` (another token in today's line): ends
+ * from's open turn offer (`given`), puts `from` back in the line if it was being called, swaps the two slots (from gets
+ * to's time and is told so), then calls `to`.
+ */
+async function giveTurnIn(business, from, to, session) {
+  const at = clockNow();
+  if (from.status === 'called')
+    setStatus(from, from.type === 'appointment' ? 'confirmed' : 'waiting', { calledAt: undefined });
+  Object.assign(from, { rescheduledAt: at, alertSentAt: undefined });
+  to.alertSentAt = undefined;
+  await endOpenOffer(from._id, 'given', session);
+  await swapSlots(from, to, session);
+  await callToken(business, to, session);
+  await notify(
+    [
+      {
+        user: from.user,
+        type: 'booking',
+        title: 'Your new time',
+        message: `${business.name} gave your turn to another customer. Your new time is ${clockLabel(from.slot)}. Token ${displayCode(from)}.`,
+        resourceId: from._id,
+      },
+    ],
+    session,
+  );
+}
+/**
+ * Call Next: completes whoever is being served, then calls the first in line (by time slot). When the first in line is
+ * running late with an open turn offer, their turn goes to the next in line instead (giveTurnIn: swap + call).
+ */
 export async function next(user, businessId) {
   const result = await queueChange(businessId, async (business, session) => {
     await requireProviderAccess(user, businessId, MANAGE, session);
@@ -134,6 +175,15 @@ export async function next(user, businessId) {
         { session },
       );
       return { completedId: order.serving._id, calledId: null };
+    }
+    const second = order.line[1];
+    if (first.lateAt && second && (await openOfferOf(first._id, session))) {
+      const late = await findToken(first._id, session),
+        to = await findToken(second._id, session);
+      if (late.slotStart && to.slotStart) {
+        await giveTurnIn(business, late, to, session);
+        return { completedId: order.serving?._id ?? null, calledId: to._id };
+      }
     }
     await callToken(business, await findToken(first._id, session), session);
     return { completedId: order.serving?._id ?? null, calledId: first._id };
@@ -161,6 +211,38 @@ export async function call(user, tokenId) {
     return token;
   });
   return view(token, { forBusiness: true });
+}
+/**
+ * POST /tokens/:id/give-turn { toTokenId }: the doctor gives the turn of the customer being called or first in line
+ * (usually one running late) to any other token in today's line, walk-ins included (giveTurnIn). Returns the business
+ * views `{ given, called }`. 409 INVALID_STATE when `tokenId` is not being called or first in line today; 422
+ * INVALID_TOKEN when `toTokenId` is not another token in today's line.
+ */
+export async function giveTurn(user, tokenId, { toTokenId }) {
+  const found = await findToken(tokenId);
+  const ids = await queueChange(found.business, async (business, session) => {
+    await requireProviderAccess(user, business._id, MANAGE, session);
+    const from = await findToken(tokenId, session);
+    const today = todayOf(business);
+    const first = queueOrder(await liveTokens(business._id, today, session)).line[0];
+    const turnNow = from.status === 'called' || (first && sameId(first._id, from._id));
+    if (from.serviceDay !== today || !turnNow || !from.slotStart)
+      throw invalidState('Only the customer being called or first in line can give their turn to someone else.');
+    const to = sameId(toTokenId, from._id) ? null : await Token.findById(toTokenId).session(session);
+    if (
+      !to ||
+      !sameId(to.business, business._id) ||
+      to.serviceDay !== today ||
+      !WAITING_STATUSES.includes(to.status) ||
+      !to.slotStart
+    )
+      throw new ApiError(422, 'INVALID_TOKEN', "Choose another customer in today's line.");
+    await giveTurnIn(business, from, to, session);
+    return { givenId: from._id, calledId: to._id };
+  });
+  const given = await Token.findById(ids.givenId).lean(),
+    called = await Token.findById(ids.calledId).lean();
+  return { given: await view(given, { forBusiness: true }), called: await view(called, { forBusiness: true }) };
 }
 /**
  * Moves a pending or confirmed appointment to a free slot of another (or the same) bookable day; it is then confirmed.

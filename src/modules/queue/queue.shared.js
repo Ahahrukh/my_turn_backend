@@ -1,15 +1,15 @@
-// Database helpers shared by the queue services (booking, customer, queue-actions, business-reads, views):
+// Database helpers shared by the queue services (booking, customer, queue-actions, turn-offers, business-reads, views):
 // the day's live tokens, notifications and turn alerts, the per-business serialized queue change, token lookup and
-// state changes, the customer booking rules, choosing a free time slot and moving a token to another slot. Pure rules
-// (no database) live in queue.logic.js.
-import { Provider, Token, User, Notification } from '../../models/index.js';
+// state changes, the customer booking rules, choosing a free time slot (and placing a queue joiner), moving a token to
+// another slot, swapping two tokens' slots and ending turn offers. Pure rules (no database) live in queue.logic.js.
+import { Provider, Token, TurnOffer, User, Notification } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
 import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { toMinutes, zonedDate } from '../../common/time.js';
 import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
-import { allSlots, availabilityFor } from '../businesses/slots.js';
+import { allSlots, availabilityFor, offeredSlots } from '../businesses/slots.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
@@ -17,6 +17,7 @@ import {
   pickTokenCode,
   positionOf,
   queueOrder,
+  queuePlacement,
   todayOf,
 } from './queue.logic.js';
 
@@ -26,7 +27,7 @@ export const READ = { $in: ['queue.manage', 'appointments.read'] };
 
 export const liveTokens = (businessId, day, session) =>
   Token.find({ business: businessId, serviceDay: day, status: { $in: LIVE_STATUSES } })
-    .select('_id tokenNumber tokenCode status user alertSentAt slotStart slotEnd')
+    .select('_id tokenNumber tokenCode status user alertSentAt slotStart slotEnd lateAt')
     .session(session || null)
     .lean();
 
@@ -219,6 +220,22 @@ export function pickSlot(availability, requested) {
     throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick another free slot.', availability);
   throw slotError('SLOT_UNAVAILABLE', 'That time is not available. Please pick one of the free slots.', availability);
 }
+/** No queue turn left today for someone joining now (Join Queue and the queue estimate). */
+const noQueueTurns = (availability) =>
+  slotError('NO_SLOTS_LEFT', 'No queue turns are left today. Book an appointment for another day.', availability);
+/** The placement of a queue joiner (queue.logic.queuePlacement) in today's `availability`, or 409 NO_SLOTS_LEFT. */
+export function placeInQueue(availability, travelMinutes) {
+  const placement = queuePlacement(offeredSlots(availability), travelMinutes);
+  if (!placement) throw noQueueTurns(availability);
+  return placement;
+}
+/** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
+export const originOf = (user, near) =>
+  near?.latitude !== undefined && near?.longitude !== undefined
+    ? { latitude: near.latitude, longitude: near.longitude }
+    : user?.location?.coordinates?.length === 2
+      ? { longitude: user.location.coordinates[0], latitude: user.location.coordinates[1] }
+      : null;
 /** A duplicate-key error on the unique {business, slotStart} index of active tokens. */
 export const isSlotClash = (error) =>
   error?.code === 11000 && (error.keyPattern?.slotStart || /slotStart/.test(error.message ?? ''));
@@ -279,3 +296,32 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
     throw error;
   }
 }
+
+// ---------- Swapping turns and ending turn offers ----------
+/**
+ * Swaps the time slots (`slot`, `slotStart`, `slotEnd`) of two tokens of one day and saves both documents, with any
+ * other changes already made to them; numbers and codes stay. The unique {business, slotStart} index of active tokens
+ * is checked on every write, even inside a transaction, so `a` is parked first (its slotStart unset, which takes it out
+ * of the partial index), then `b` takes a's slot, then `a` takes b's.
+ */
+export async function swapSlots(a, b, session) {
+  const slotOf = (t) => ({ slot: t.slot, slotStart: t.slotStart, slotEnd: t.slotEnd });
+  const [fromA, fromB] = [slotOf(a), slotOf(b)];
+  await Token.updateOne({ _id: a._id }, { $unset: { slotStart: '' } }, { session });
+  Object.assign(b, fromA);
+  await b.save({ session });
+  Object.assign(a, fromB);
+  await a.save({ session });
+}
+/** Ends the open turn offer of a late token, if there is one (`reason`: TurnOffer endedReason). */
+export const endOpenOffer = (lateTokenId, reason, session) =>
+  TurnOffer.updateOne(
+    { lateToken: lateTokenId, status: 'open' },
+    { $set: { status: 'ended', endedReason: reason } },
+    { session },
+  );
+/** The open offer of a late token (or null). */
+export const openOfferOf = (lateTokenId, session) =>
+  TurnOffer.findOne({ lateToken: lateTokenId, status: 'open' })
+    .session(session || null)
+    .lean();

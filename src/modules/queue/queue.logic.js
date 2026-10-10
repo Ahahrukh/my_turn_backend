@@ -1,13 +1,20 @@
 // Pure queue rules (no database access), shared by discovery, booking, the live queue and Call Next.
 import { localNow, now as clockNow } from '../../common/time.js';
-import { timezoneOf } from '../businesses/hours.js';
+import { availabilityNow, timezoneOf } from '../businesses/hours.js';
 // Active = still in the queue or about to be. Terminal = completed, skipped (can be recalled), no_show, cancelled.
 export const ACTIVE_STATUSES = ['pending', 'waiting', 'confirmed', 'arrived', 'called'];
 // In the line (by time slot). `pending` (an appointment the business has not confirmed) is never in the line.
 export const WAITING_STATUSES = ['arrived', 'waiting', 'confirmed'];
 // Statuses the live position is computed for.
 export const LIVE_STATUSES = [...WAITING_STATUSES, 'called'];
-const TRAVEL_BUFFER_MINUTES = 10;
+/** Appointments: leave so you arrive this many minutes before the slot. */
+const APPOINTMENT_BUFFER_MINUTES = 10;
+/** Queue tokens: the buffer added to travel and the queue wait when a token is placed (and for its leave-by). */
+export const QUEUE_BUFFER_MINUTES = 2;
+/** How long the next person has to take a running-late customer's turn. */
+export const OFFER_MINUTES = 3;
+/** "Running late" can be used this many times per token. */
+export const LATE_MOVES_PER_TOKEN = 1;
 export const tokenLabel = (number) => `A${number}`;
 // Public token codes: "TKN" + 3 digits + "MT" (TKN910MT), random and unique per business per service day.
 export const TOKEN_CODE_PATTERN = /^TKN\d{3}MT$/;
@@ -22,11 +29,18 @@ export function pickTokenCode(used, random = Math.random) {
 }
 /** What notifications and messages call a token: its code, or "A12" for older tokens without one. */
 export const displayCode = (token) => token.tokenCode ?? tokenLabel(token.tokenNumber);
-/** When to leave: slotStart − travelMinutes − TRAVEL_BUFFER_MINUTES (null without a slot or a travel time). */
+/** The buffer before a token's slot: QUEUE_BUFFER_MINUTES for queue tokens, APPOINTMENT_BUFFER_MINUTES otherwise. */
+const bufferOf = (token) => (token.type === 'appointment' ? APPOINTMENT_BUFFER_MINUTES : QUEUE_BUFFER_MINUTES);
+/** When to leave: slotStart − travelMinutes − the buffer (null without a slot or a travel time). */
 export const leaveByOf = (token) =>
   token.slotStart && token.travelMinutes != null
-    ? new Date(new Date(token.slotStart).getTime() - (token.travelMinutes + TRAVEL_BUFFER_MINUTES) * 60000)
+    ? new Date(new Date(token.slotStart).getTime() - (token.travelMinutes + bufferOf(token)) * 60000)
     : null;
+/** "12:52" → "12:52 PM" (the business-local time as notifications show it). */
+export function clockLabel(hhmm) {
+  const [hours, minutes] = hhmm.split(':').map(Number);
+  return `${hours % 12 || 12}:${String(minutes).padStart(2, '0')} ${hours < 12 ? 'AM' : 'PM'}`;
+}
 export const todayOf = (business) => localNow(timezoneOf(business)).day;
 /** Today's current token for display: only meaningful on the day it was set. */
 export const currentTokenOf = (business) =>
@@ -51,7 +65,8 @@ export const minutesUntil = (slotStart, at = clockNow()) =>
  *   peopleAhead          = customers called before this one (line position) + 1 if someone else is being served
  *   estimatedWaitMinutes = minutes until the token's slot starts (min 0); peopleAhead × avgServiceMinutes for an old
  *                          token without a slot
- *   leaveInMinutes       = max(estimatedWaitMinutes − 10 min travel buffer, 0)
+ *   leaveInMinutes       = queue tokens: max(estimatedWaitMinutes − travelMinutes (0 when unknown) − 2 min buffer, 0),
+ *                          so it follows leaveBy; appointments: max(estimatedWaitMinutes − 10 min, 0)
  */
 export function positionOf(token, order, business) {
   const avg = business.avgServiceMinutes || 15;
@@ -64,10 +79,65 @@ export function positionOf(token, order, business) {
   return {
     peopleAhead,
     estimatedWaitMinutes,
-    leaveInMinutes: Math.max(estimatedWaitMinutes - TRAVEL_BUFFER_MINUTES, 0),
+    leaveInMinutes: Math.max(
+      estimatedWaitMinutes - (token.type === 'appointment' ? 0 : (token.travelMinutes ?? 0)) - bufferOf(token),
+      0,
+    ),
     isYourTurn: false,
   };
 }
 /** Fallback wait for someone joining now when no slot is left: everyone in the line plus the one being served. */
 export const newJoinerWait = (order, business) =>
   (order.line.length + (order.serving ? 1 : 0)) * (business.avgServiceMinutes || 15);
+
+// ---------- Queue placement (Join Queue without a time picker) ----------
+/**
+ * Where a customer joining the queue now is placed, from today's free slots in order (each starting at or after `at`):
+ *   queueWaitMinutes = minutes until the first free slot starts (0 if it starts now)
+ *   target           = at + queueWaitMinutes + travelMinutes (0 when unknown) + QUEUE_BUFFER_MINUTES
+ *   slot             = the first free slot starting at or after target
+ *   waitMinutes      = minutes until that slot starts ("Your turn in about N min")
+ * Returns null when no free slot is left or none starts late enough.
+ */
+export function queuePlacement(freeSlots, travelMinutes, at = clockNow()) {
+  if (!freeSlots.length) return null;
+  const queueWaitMinutes = minutesUntil(freeSlots[0].startAt, at);
+  const travel = travelMinutes ?? 0;
+  const target = at.getTime() + (queueWaitMinutes + travel + QUEUE_BUFFER_MINUTES) * 60000;
+  const slot = freeSlots.find((s) => new Date(s.startAt).getTime() >= target);
+  if (!slot) return null;
+  return {
+    slot,
+    queueWaitMinutes,
+    travelMinutes: travel,
+    bufferMinutes: QUEUE_BUFFER_MINUTES,
+    waitMinutes: minutesUntil(slot.startAt, at),
+  };
+}
+/** The `queueEstimate` snapshot of a placement: `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`. */
+export const estimateOf = ({ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }) => ({
+  queueWaitMinutes,
+  travelMinutes,
+  bufferMinutes,
+  waitMinutes,
+});
+/** Whether a customer could join today's queue right now (taking tokens, not paused, inside a session, switched on). */
+export const queueJoinableNow = (business, at = clockNow()) =>
+  business.isAcceptingTokens !== false && !business.isPaused && availabilityNow(business, at).availableNow;
+
+// ---------- Running late ----------
+/**
+ * Why the customer cannot use "Running late" on `token` now (null = allowed). `order` is today's queueOrder. Allowed for
+ * today's queue tokens and confirmed appointments that are being called or first in line, not checked in, and not moved
+ * LATE_MOVES_PER_TOKEN times already.
+ */
+export function lateRefusal(token, order, today) {
+  if (token.serviceDay !== today || !ACTIVE_STATUSES.includes(token.status))
+    return 'This booking can no longer be changed.';
+  if (token.status === 'arrived' || token.arrivedAt) return "You're already checked in.";
+  if ((token.lateMoves ?? 0) >= LATE_MOVES_PER_TOKEN) return 'You can only move once per token.';
+  const nearly = "You can do this when it's nearly your turn.";
+  if (token.type === 'appointment' && !['confirmed', 'called'].includes(token.status)) return nearly;
+  if (token.status === 'called') return null;
+  return order?.line[0] && String(order.line[0]._id) === String(token._id) ? null : nearly;
+}

@@ -1,7 +1,15 @@
 import { Provider, ProviderType, Specialty, Staff, User, Slot, Notification, Token } from '../../models/index.js';
 import { availabilityNow, hoursOf, openNow } from '../businesses/hours.js';
-import { SLOT_MINUTES, todaySummaries } from '../businesses/slots.js';
-import { WAITING_STATUSES, currentTokenOf, todayOf } from '../queue/queue.logic.js';
+import { SLOT_MINUTES, offeredSlots, summaryOf, todayAvailabilities } from '../businesses/slots.js';
+import {
+  WAITING_STATUSES,
+  currentTokenOf,
+  estimateOf,
+  queueJoinableNow,
+  queuePlacement,
+  todayOf,
+} from '../queue/queue.logic.js';
+import { estimateTravel } from '../travel/travel.service.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { withRequirement } from '../businesses/onboarding.service.js';
 import { ensure } from '../../common/errors.js';
@@ -62,13 +70,30 @@ const publicStages = () => [
 const doctorCodeOf = (business) =>
   business.type === 'doctor' && business.businessCode ? business.businessCode.replace(/^BUS/, 'MTD') : null;
 /**
+ * A list card's queue estimate for someone at `origin` joining now: the Join Queue placement (queue.logic.queuePlacement)
+ * with the straight-line travel estimate (never Google, so lists stay cheap), as
+ * `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`; null without an origin or a business location, or
+ * when the queue can't be joined now (not taking tokens, paused, closed or not available, no turns left).
+ */
+function listQueueEstimate(business, availability, origin) {
+  const destination = business.location?.coordinates?.length === 2 && {
+    longitude: business.location.coordinates[0],
+    latitude: business.location.coordinates[1],
+  };
+  if (!origin || !destination || !availability || !queueJoinableNow(business)) return null;
+  const placement = queuePlacement(offeredSlots(availability), estimateTravel(origin, destination).travelMinutes);
+  return placement && estimateOf(placement);
+}
+/**
  * Adds the live, time-dependent fields to public business records (computed here so every client gets the same answer):
  *   hours (the 7 saved days, or the defaults), isOpenNow, currentToken (today's, else null), waitingCount (today's line),
  *   doctorCode (clinics only), slotMinutes (always 10), `availability` (today's time slots: lastBooked, nextSlot,
  *   nextSlots, remainingToday, isFull, isClosed; see businesses/slots.js) and the effective availability
  *   isAvailable, availableNow, availableUntil, nextAvailableAt (businesses/hours.availabilityNow).
+ * With `queueEstimateFrom` (lists: the caller's origin `{latitude, longitude}`, or null) each item also gets
+ * `queueEstimate` (listQueueEstimate).
  */
-export async function withLiveState(items) {
+export async function withLiveState(items, { queueEstimateFrom } = {}) {
   if (!items.length) return items;
   const days = new Map(items.map((item) => [String(item._id), todayOf(item)]));
   const counts = await Token.aggregate([
@@ -82,7 +107,7 @@ export async function withLiveState(items) {
     { $group: { _id: { business: '$business', day: '$serviceDay' }, count: { $sum: 1 } } },
   ]);
   const waiting = new Map(counts.map((row) => [`${row._id.business}|${row._id.day}`, row.count]));
-  const availability = await todaySummaries(items);
+  const availability = await todayAvailabilities(items);
   return items.map(({ currentTokenDay, ...item }) => ({
     ...item,
     hours: hoursOf(item),
@@ -92,7 +117,10 @@ export async function withLiveState(items) {
     currentToken: currentTokenOf({ ...item, currentTokenDay }),
     waitingCount: waiting.get(`${item._id}|${days.get(String(item._id))}`) ?? 0,
     doctorCode: doctorCodeOf(item),
-    availability: availability.get(String(item._id)),
+    availability: summaryOf(availability.get(String(item._id))),
+    ...(queueEstimateFrom !== undefined
+      ? { queueEstimate: listQueueEstimate(item, availability.get(String(item._id)), queueEstimateFrom) }
+      : {}),
   }));
 }
 export const activeTypeKeys = async () =>
@@ -172,14 +200,19 @@ const OPEN_NOW_SCAN_LIMIT = 1000;
 /**
  * Shared discovery query for /providers and /businesses. `filter` is a Provider match; with `near` results are nearest
  * first (within `radiusKm` when given), otherwise highest rated first. `openNow` keeps only businesses open right now.
+ * Every item gets `queueEstimate` from `origin` (default `near`; null without one), see withLiveState.
  */
-export async function searchPublic({ filter, near, radiusKm, page, limit, openNow: onlyOpen = false }) {
+export async function searchPublic({ filter, near, origin, radiusKm, page, limit, openNow: onlyOpen = false }) {
+  const live = { queueEstimateFrom: origin ?? (hasPoint(near) ? near : null) };
   const first = hasPoint(near)
     ? [geoNear(near, filter, radiusKm ? radiusKm * 1000 : undefined), { $sort: { distanceMeters: 1, _id: 1 } }]
     : [{ $match: filter }, { $sort: { rating: -1, name: 1, _id: 1 } }];
   if (onlyOpen) {
     const open = (
-      await withLiveState(await Provider.aggregate([...first, { $limit: OPEN_NOW_SCAN_LIMIT }, ...publicStages()]))
+      await withLiveState(
+        await Provider.aggregate([...first, { $limit: OPEN_NOW_SCAN_LIMIT }, ...publicStages()]),
+        live,
+      )
     ).filter((item) => item.isOpenNow);
     return { items: open.slice((page - 1) * limit, page * limit), total: open.length, page, limit };
   }
@@ -192,7 +225,7 @@ export async function searchPublic({ filter, near, radiusKm, page, limit, openNo
       },
     },
   ]);
-  return { items: await withLiveState(result[0].items), total: result[0].count[0]?.total || 0, page, limit };
+  return { items: await withLiveState(result[0].items, live), total: result[0].count[0]?.total || 0, page, limit };
 }
 export async function search(query) {
   const { longitude, latitude, radiusKm, page, limit, specialty, type, name } = query;

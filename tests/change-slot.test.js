@@ -1,5 +1,6 @@
-// Change slot: the customer moves their own token (POST /tokens/:id/reschedule by the token's customer), while the
-// same route stays the business's reschedule for the owner and staff. Clock pinned: Monday 2026-10-05 09:00 IST.
+// Change slot: the customer moves their own appointment (POST /tokens/:id/reschedule by the token's customer; queue
+// tokens are refused with QUEUE_TOKEN_NO_SLOT), while the same route stays the business's reschedule for the owner and
+// staff. Clock pinned: Monday 2026-10-05 09:00 IST.
 import { before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -56,35 +57,25 @@ after(async () => {
   await stop(ctx?.repl);
 });
 
-test('a queue token moves to a later free slot today and stays waiting; the owner is told', async () => {
-  const [a] = customers;
+test('a queue token cannot change its slot: it gets the next turn automatically', async () => {
+  const [a, b] = customers;
   tokens.a = ok(await book(a), 201);
-  assert.equal(tokens.a.slot, '09:00');
-  const moved = ok(await change(a, tokens.a, { day: TODAY, slotStart: '10:00' }));
-  assert.deepEqual(
-    [moved.status, moved.type, moved.serviceDay, moved.slot, moved.tokenNumber, moved.tokenCode],
-    ['waiting', 'queue', TODAY, '10:00', tokens.a.tokenNumber, tokens.a.tokenCode],
-  );
-  assert.ok(moved.rescheduledAt);
-  // The customer view (like cancel): no business-only `customer` block, and the live position follows the new slot.
-  assert.equal('customer' in moved, false);
-  assert.equal(moved.live.slotStart, moved.slotStart);
-  const notice = await lastNotice(owner, 'Slot changed');
-  assert.equal(notice.type, 'queue');
-  assert.equal(notice.message, `Patient A moved token ${tokens.a.tokenCode} to 10:00.`);
-  assert.equal(notice.resourceId, String(tokens.a._id));
-  // The old slot is free again: the next joiner takes 09:00.
-  tokens.b = ok(await book(customers[1]), 201);
-  assert.equal(tokens.b.slot, '09:00');
-});
-
-test('an arrived queue token keeps arrived when it moves within today', async () => {
-  const b = customers[1];
-  const arrived = ok(await post(`/tokens/${tokens.b._id}/arrive`, b));
-  assert.equal(arrived.status, 'arrived');
-  const moved = ok(await change(b, tokens.b, { day: TODAY, slot: '10:30' }));
-  assert.deepEqual([moved.status, moved.slot], ['arrived', '10:30']);
-  assert.equal(moved.arrivedAt, arrived.arrivedAt);
+  assert.equal(tokens.a.slot, '09:10'); // placed by the server: 09:00 is within the 2-minute buffer
+  const refusal = [
+    409,
+    'QUEUE_TOKEN_NO_SLOT',
+    "Queue tokens get the next turn automatically. If you can't make it, use Running late.",
+  ];
+  fails(await change(a, tokens.a, { day: TODAY, slotStart: '10:00' }), ...refusal);
+  fails(await change(a, tokens.a, { day: TODAY }), ...refusal);
+  // Arrived queue tokens too; nothing moves and the owner is not told.
+  tokens.b = ok(await book(b), 201);
+  ok(await post(`/tokens/${tokens.b._id}/arrive`, b));
+  fails(await change(b, tokens.b, { day: TODAY, slot: '10:30' }), ...refusal);
+  const stored = await ctx.models.Token.find({ _id: { $in: [tokens.a._id, tokens.b._id] } }).lean();
+  assert.deepEqual(stored.map((t) => t.slot).sort(), ['09:10', '09:20']);
+  assert.ok(stored.every((t) => !t.rescheduledAt));
+  assert.equal(await lastNotice(owner, 'Slot changed'), null);
 });
 
 test('an appointment moved to tomorrow goes back to pending with a new number; the owner is asked to confirm', async () => {
@@ -133,11 +124,11 @@ test("another customer's token is 403; a token from an earlier day or a finished
     user: customers[4].user._id,
     createdBy: customers[4].user._id,
     customerName: 'Patient E',
-    type: 'queue',
+    type: 'appointment',
     serviceDay: '2026-10-04',
     tokenNumber: 1,
     tokenCode: 'TKN001MT',
-    status: 'waiting',
+    status: 'confirmed',
     active: true,
   });
   fails(
@@ -155,42 +146,37 @@ test("another customer's token is 403; a token from an earlier day or a finished
   );
 });
 
-test('queue tokens stay today; the same slot is SAME_SLOT and a booked one SLOT_TAKEN', async () => {
-  const a = customers[0];
+test('the same slot is SAME_SLOT, a booked one SLOT_TAKEN, and the day rules apply', async () => {
+  const c = customers[2];
+  // C's appointment is tomorrow at 12:00; F books tomorrow 12:30.
+  tokens.f = ok(await book(customers[5], { type: 'appointment', day: TOMORROW, slotStart: '12:30' }), 201);
   fails(
-    await change(a, tokens.a, { day: TOMORROW, slotStart: '10:00' }),
-    422,
-    'INVALID_DAY',
-    'Queue tokens are for today. To come another day, book an appointment.',
+    await change(c, tokens.c, { day: TOMORROW, slotStart: '12:00' }),
+    409,
+    'SAME_SLOT',
+    'This is already your slot.',
   );
-  fails(await change(a, tokens.a, { day: TODAY, slotStart: '10:00' }), 409, 'SAME_SLOT', 'This is already your slot.');
-  // B holds 10:30.
-  const taken = fails(await change(a, tokens.a, { day: TODAY, slotStart: '10:30' }), 409, 'SLOT_TAKEN');
-  assert.equal(taken.details.availability.date, TODAY);
+  const taken = fails(await change(c, tokens.c, { day: TOMORROW, slotStart: '12:30' }), 409, 'SLOT_TAKEN');
+  assert.equal(taken.details.availability.date, TOMORROW);
   assert.ok(Array.isArray(taken.details.availability.next));
-  fails(await change(a, tokens.a, { day: TODAY, slotStart: '10:05' }), 409, 'SLOT_UNAVAILABLE');
+  fails(await change(c, tokens.c, { day: TOMORROW, slotStart: '12:05' }), 409, 'SLOT_UNAVAILABLE');
   fails(
-    await change(customers[2], tokens.c, { day: '2026-10-08', slotStart: '10:00' }),
+    await change(c, tokens.c, { day: '2026-10-08', slotStart: '10:00' }),
     422,
     'INVALID_DAY',
     'Appointments can be booked for today and the next two days.',
   );
-  // C already holds an appointment tomorrow; a queue token today and a move of that appointment to today clash.
-  ok(await book(customers[2]), 201);
-  fails(await change(customers[2], tokens.c, { day: TODAY, slotStart: '15:00' }), 409, 'TOKEN_ALREADY_ACTIVE');
-  const stored = await ctx.models.Token.findById(tokens.a._id).lean();
-  assert.equal(stored.slot, '10:00');
+  // C also joins today's queue; moving the appointment to today would make two active tokens that day.
+  ok(await book(c), 201);
+  fails(await change(c, tokens.c, { day: TODAY, slotStart: '15:00' }), 409, 'TOKEN_ALREADY_ACTIVE');
+  const stored = await ctx.models.Token.findById(tokens.c._id).lean();
+  assert.deepEqual([stored.serviceDay, stored.slot], [TOMORROW, '12:00']);
 });
 
-test('a paused queue, a switched-off business and a business not taking tokens refuse the change', async () => {
-  const a = customers[0];
+test('a paused queue, a switched-off business and a business not taking tokens refuse a move to today', async () => {
+  const f = customers[5];
   ok(await post(`/businesses/${business._id}/queue/pause`, owner, { paused: true }));
-  fails(
-    await change(a, tokens.a, { day: TODAY, slotStart: '14:00' }),
-    409,
-    'QUEUE_PAUSED',
-    'The queue is paused right now. Please try again in a little while.',
-  );
+  fails(await change(f, tokens.f, { day: TODAY, slotStart: '14:00' }), 409, 'NOT_AVAILABLE');
   ok(await post(`/businesses/${business._id}/queue/pause`, owner, { paused: false }));
   ok(
     await request(ctx.app)
@@ -198,7 +184,7 @@ test('a paused queue, a switched-off business and a business not taking tokens r
       .set(auth(owner))
       .send({ available: false }),
   );
-  fails(await change(a, tokens.a, { day: TODAY, slotStart: '14:00' }), 409, 'NOT_AVAILABLE');
+  fails(await change(f, tokens.f, { day: TODAY, slotStart: '14:00' }), 409, 'NOT_AVAILABLE');
   // Another day needs only an open day.
   assert.equal(ok(await change(customers[3], tokens.d, { day: LATER, slotStart: '09:30' })).slot, '09:30');
   ok(
@@ -209,13 +195,14 @@ test('a paused queue, a switched-off business and a business not taking tokens r
   );
   await ctx.models.Provider.updateOne({ _id: business._id }, { $set: { isAcceptingTokens: false } });
   fails(
-    await change(a, tokens.a, { day: TODAY, slotStart: '14:00' }),
+    await change(f, tokens.f, { day: TODAY, slotStart: '14:00' }),
     409,
     'NOT_ACCEPTING_TOKENS',
     'This business is not accepting tokens right now.',
   );
   await ctx.models.Provider.updateOne({ _id: business._id }, { $set: { isAcceptingTokens: true } });
-  assert.equal(ok(await change(a, tokens.a, { day: TODAY, slotStart: '14:00' })).slot, '14:00');
+  const moved = ok(await change(f, tokens.f, { day: TODAY, slotStart: '14:00' }));
+  assert.deepEqual([moved.serviceDay, moved.slot, moved.status], [TODAY, '14:00', 'pending']);
 });
 
 test('the business reschedule is unchanged: owner moves the appointment, it is confirmed, the customer is told', async () => {
@@ -240,15 +227,19 @@ test('the business reschedule is unchanged: owner moves the appointment, it is c
 });
 
 test('once called, the customer cannot change the slot', async () => {
-  const a = customers[0];
-  const called = ok(await post(`/tokens/${tokens.a._id}/call`, owner));
+  const f = customers[5];
+  ok(await post(`/tokens/${tokens.f._id}/confirm`, owner));
+  const called = ok(await post(`/tokens/${tokens.f._id}/call`, owner));
   assert.equal(called.status, 'called');
   fails(
-    await change(a, tokens.a, { day: TODAY, slotStart: '16:00' }),
+    await change(f, tokens.f, { day: TODAY, slotStart: '16:00' }),
     409,
     'INVALID_STATE',
     'You are already being served.',
   );
-  const mine = ok(await get(`/tokens/${tokens.a._id}`, a));
+  const mine = ok(await get(`/tokens/${tokens.f._id}`, f));
   assert.equal(mine.slot, '14:00');
+  // A called queue token gets the queue answer.
+  ok(await post(`/tokens/${tokens.a._id}/call`, owner));
+  fails(await change(customers[0], tokens.a, { day: TODAY, slotStart: '16:00' }), 409, 'QUEUE_TOKEN_NO_SLOT');
 });

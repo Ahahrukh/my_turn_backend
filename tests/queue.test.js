@@ -11,7 +11,8 @@ let ctx,
   business,
   tokens = {};
 // Open around the clock every day, and the API clock is pinned to Monday 2026-10-05 09:00 IST, so the suite does not
-// depend on when it runs. Slots are 10 minutes: the first tokens get 09:00, 09:10, 09:20…
+// depend on when it runs. Slots are 10 minutes. Queue tokens are placed by the server: without a location the first
+// free slot at or after now + queue wait + 2 min, so the first joiners get 09:10, 09:20, 09:30… and 09:00 stays a gap.
 const allDay = [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, isClosed: false, open: '00:00', close: '23:59' }));
 const businessBody = {
   type: 'doctor',
@@ -136,9 +137,9 @@ test('parallel bookings get unique sequential token numbers', async () => {
   const results = await Promise.all(customers.slice(0, 5).map((user) => book(user)));
   const numbers = results.map((res) => ok(res, 201).tokenNumber).sort((a, b) => a - b);
   assert.deepEqual(numbers, [1, 2, 3, 4, 5]);
-  // Each took the next slot, in booking order: number n holds 09:00 + 10 × (n − 1).
-  for (const res of results)
-    assert.equal(res.body.data.slot, `09:${String((res.body.data.tokenNumber - 1) * 10).padStart(2, '0')}`);
+  // Each was placed in booking order: number n holds 09:00 + 10 × n (09:00 is free, but the 2-minute buffer passes it).
+  for (const res of results) assert.equal(res.body.data.slot, `09:${res.body.data.tokenNumber * 10}`);
+  assert.equal(results[0].body.data.queueEstimate.bufferMinutes, 2);
   for (const [i, res] of results.entries()) tokens[i] = res.body.data;
   assert.equal(tokens[0].tokenLabel, `A${tokens[0].tokenNumber}`);
   assert.equal(tokens[0].status, 'waiting');
@@ -182,13 +183,14 @@ test('people ahead and the wait estimate follow the queue', async () => {
   const live = ok(await get(`/tokens/${tokens[3].token._id}`, tokens[3].user)).live;
   assert.deepEqual(
     { ahead: live.peopleAhead, wait: live.estimatedWaitMinutes, leave: live.leaveInMinutes },
-    { ahead: 2, wait: 20, leave: 10 },
+    { ahead: 2, wait: 30, leave: 28 }, // 09:30; no travel known, so leave 2 minutes (the queue buffer) before
   );
   assert.equal(live.isAlmostYourTurn, true);
   fails(await get(`/tokens/${tokens[3].token._id}`, stranger), 403, 'FORBIDDEN');
   const stats = ok(await get(`/businesses/${business._id}/queue`, stranger));
   assert.equal(stats.waitingCount, 6);
-  assert.equal(stats.estimatedWaitMinutes, 60);
+  assert.equal(stats.nextSlot.start, '09:00'); // the gap the placement buffer left
+  assert.equal(stats.estimatedWaitMinutes, 0);
   assert.equal(stats.currentToken, null);
 });
 test('only the owner or permitted staff run the queue; Call Next completes the current customer and alerts those close', async () => {
@@ -226,7 +228,7 @@ test('the line follows time slots; arrived customers can be called out of turn; 
   const arrived = ok(await post(`/tokens/${tokens[5].token._id}/arrive`, tokens[5].user));
   assert.equal(arrived.status, 'arrived');
   assert.ok(await notified(owner, 'Customer has arrived'));
-  // Arriving early does not jump the line: token 3 (09:20) is still next after the one being served.
+  // Arriving early does not jump the line: token 3 (09:30) is still next after the one being served.
   assert.equal(ok(await get(`/tokens/${tokens[3].token._id}`, tokens[3].user)).live.peopleAhead, 1);
   const next = ok(await post(`/tokens/${tokens[5].token._id}/call`, staff));
   assert.equal(next.status, 'called');
@@ -252,11 +254,11 @@ test('customers cancel their own tokens until they are called', async () => {
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(cancelled.live, null);
   assert.ok(await notified(owner, 'Token cancelled'));
-  // Cancelling frees the day: the customer may book again (a new number). Token 6 held the last slot (09:50) and
-  // token 5 (09:40) is a no-show, so the last held slot is token 4's 09:30 and the next slot moves back to 09:40.
-  const again = ok(await book(tokens[6].user), 201);
+  // Cancelling frees the day: the customer may book again (a new number). Token 6 held 10:00 and token 5 (09:50) is a
+  // no-show, so both are free again; 09:00 is still free but within the 2-minute buffer, so the placement is 09:50.
+  const again = ok(await book(tokens[6].user, { slotStart: '11:00' }), 201); // an older app's slotStart is ignored
   assert.equal(again.tokenNumber, 7);
-  assert.equal(again.slot, '09:40');
+  assert.equal(again.slot, '09:50');
 });
 test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still work', async () => {
   assert.equal(ok(await post(`/businesses/${business._id}/queue/pause`, owner, { paused: true })).isPaused, true);
@@ -271,7 +273,7 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
     201,
   );
   assert.equal(walkIn.tokenNumber, 8);
-  assert.equal(walkIn.slot, '09:50');
+  assert.equal(walkIn.slot, '09:00'); // walk-ins still take the earliest free slot, here the gap at 09:00
   assert.equal(walkIn.isWalkIn, true);
   assert.equal(walkIn.user, undefined);
   assert.equal(walkIn.customer, null);
@@ -296,7 +298,7 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
   fails(await post(`/businesses/${business._id}/broadcast`, owner, { message: 'hi' }), 422, 'VALIDATION_ERROR');
   ok(await post(`/businesses/${business._id}/queue/pause`, owner, { paused: false }));
   const next = ok(await post(`/businesses/${business._id}/queue/next`, owner));
-  assert.equal(next.called.tokenNumber, 7);
+  assert.equal(next.called.tokenNumber, 8); // the walk-in's 09:00 is first in the line
 });
 test('closed days block Join Queue; appointments are requested, confirmed and rescheduled', async () => {
   const today = ok(await get(`/businesses/${business._id}/queue`, owner)).day;

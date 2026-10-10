@@ -177,6 +177,7 @@ A **business** is the existing Provider record (same collection and ids; `/provi
 | `timezone` | string | IANA |
 | `nextSlotAt` | string \| null | legacy slot booking only |
 | `distanceMeters` | number | only when the request sent coordinates |
+| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes }` (Join Queue placement, section 3.1) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0 |
 
 **POST `/businesses` — 201** (Business Setup; owner = caller)
 
@@ -214,7 +215,7 @@ Returns the **owner view**: the public shape plus `status` (`draft | pending | a
 | `openNow` | `true` keeps businesses open right now |
 | `page`, `limit` | as usual |
 
-Without coordinates results are highest `rating` first, then by name. Only **approved** businesses of active types are returned (drafts, pending, rejected and suspended ones never appear, and their detail, slots and booking are 404). Returns `{items: [public shape], total, page, limit}`.
+Without coordinates results are highest `rating` first, then by name. Only **approved** businesses of active types are returned (drafts, pending, rejected and suspended ones never appear, and their detail, slots and booking are 404). Returns `{items: [public shape], total, page, limit}`; every item carries `queueEstimate` (see the table above: from the sent coordinates, else the caller's profile location, else `null`).
 
 **GET `/businesses/:businessId`**: public shape of an approved business plus `queue` (the queue stats object below); 404 otherwise. Optional `latitude`/`longitude` add `distanceMeters`.
 
@@ -232,7 +233,7 @@ Slots are generated automatically from each day's sessions in **10-minute** piec
 | `taken` | a token holds it (any status except `cancelled`/`no_show`, online or offline) |
 | `past` | it starts before now (a slot already running is past) |
 
-Any free slot can be booked (`slotStart`); without one a booking takes the **earliest free** slot. A cancelled or no-show token frees its slot at once (it becomes a free gap). Bookable days: today and the next two days. Clients hide `past` slots and show `taken` ones disabled.
+Appointments and walk-ins can book any free slot (`slotStart`); without one they take the **earliest free** slot. **Queue tokens are placed by the server** (section 3.1): the first free slot at or after now + the wait for the first free slot + travel + 2 minutes, so a free slot right now can stay a gap for a walk-in. A cancelled or no-show token frees its slot at once (it becomes a free gap). Bookable days: today and the next two days. Clients hide `past` slots and show `taken` ones disabled.
 
 Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO }` (local times plus the exact instants); slots in `sessions[].slots` add `status`.
 
@@ -399,10 +400,14 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 | `pending` | confirm (business) | `confirmed` | booking "Appointment confirmed" |
 | `pending` | reject (business) | `cancelled` | booking "Appointment declined" |
 | `pending`, `confirmed` | reschedule (business) | `confirmed` | booking "Appointment rescheduled" |
-| `waiting`, `arrived` (queue token, today) | change slot (customer, same route) | unchanged (`waiting` / `arrived`) | owner: queue "Slot changed" |
 | `pending`, `confirmed`, `arrived` (appointment) | change slot (customer, same route) | `pending` (`arrived` stays `arrived` when moved within the same day) | owner: booking "Appointment moved" |
+| any (queue token) | change slot (customer) | refused: `409 QUEUE_TOKEN_NO_SLOT` | none |
+| `called`, or first in line (`waiting`, or a `confirmed` appointment) | running late (customer, once per token) | `called` → `waiting` (queue) / `confirmed` (appointment); otherwise unchanged | first candidate: offer "A turn is free now"; customer: booking "Running late noted" (no candidate: "Your place is kept"); owner: queue "Running late" (only when the turn is offered) |
+| in the line, offered a turn | accept offer (customer) | unchanged; the two tokens swap slots | taker: turn "You're next"; late customer: booking "Your new time"; owner: queue "Turn swapped" |
+| in the line, offered a turn | decline offer / no answer in 3 min / cancel | unchanged | next candidate: offer "A turn is free now"; with nobody left the late customer: booking "Your place is kept" |
+| `called`, or first in line | give turn (business) to another token in the line | `called` → `waiting` / `confirmed` (slots swapped); the other token → `called` | late customer: booking "Your new time"; the other: turn "It's your turn now" |
 | `waiting`, `confirmed` (today) | arrive (customer: "I have reached"; or business: Mark Arrived) | `arrived` | customer action only → owner: queue "Customer has arrived" |
-| first in line | Call Next (business) | `called` | turn "It's your turn now" |
+| first in line | Call Next (business) | `called` (a first-in-line token running late with an open offer is skipped: its turn is given to the next in line, as give turn) | turn "It's your turn now" |
 | `waiting`, `confirmed`, `arrived`, `skipped`, `called` (today) | call (business: Call / Recall) | `called` | turn "It's your turn now" (from `skipped`: "You are being called again") |
 | `called` | complete (business) | `completed` | none |
 | `called` | skip (business) | `skipped` | queue "Your token was skipped" |
@@ -411,7 +416,7 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 
 Calling anyone (Call Next or call) first **completes** whoever is still `called` that day. The line order is by time slot (`slotStart`, then number): `arrived`, `waiting` and `confirmed` tokens; `pending` is never in the line. An arrived customer can be called out of turn with `/tokens/:id/call`. After every queue change each customer in today's line with `TURN_ALERT_AHEAD` (default 3) or fewer people ahead gets one turn notification "It's almost your turn" (once per token). Repeating an action that already happened returns the token unchanged; any other invalid move is `409 INVALID_STATE` with a user-facing message.
 
-**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes = max(estimatedWaitMinutes − 10, 0)`. For someone joining now (queue stats): minutes until `nextSlot`.
+**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes` follows `leaveBy`: queue tokens `max(estimatedWaitMinutes − travelMinutes (0 when unknown) − 2, 0)`, appointments `max(estimatedWaitMinutes − 10, 0)`. For someone joining the queue now use `GET /businesses/:id/queue/estimate` (3.1); queue stats' `estimatedWaitMinutes` is still the minutes until `nextSlot`.
 
 **Token shape**
 
@@ -427,13 +432,20 @@ Calling anyone (Call Next or call) first **completes** whoever is still `called`
 | `distanceMeters`, `travelMinutes` | number \| null: road distance and minutes to reach the business from the customer's location (sent with the booking or the refresh, else the profile location); `null` without a location (walk-ins) |
 | `travelSource` | `"google"` (Routes API computeRoutes, driving, TRAFFIC_AWARE live traffic) \| `"estimate"` (straight line × 1.3 at 20 km/h, used without a key or when Google fails or takes over 3 s) \| `null` |
 | `travelComputedAt` | when travel was last computed (ISO) or `null` |
-| `leaveBy` | ISO or `null`: `slotStart − travelMinutes − 10 min` (null without a slot or a travel time). Highlight it within 10 minutes |
+| `leaveBy` | ISO or `null`: queue tokens `slotStart − travelMinutes − 2 min`, appointments `slotStart − travelMinutes − 10 min` (null without a slot or a travel time). Highlight it within 10 minutes |
+| `queueEstimate` | queue tokens joined by a customer: `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`, the placement at join (a snapshot; `travelMinutes` is `0` when no location was known); `null` for appointments, walk-ins and older tokens |
+| `lateAt`, `lateMoves` | "Running late": when the customer used it (ISO or `null`) and how many times (`0` or `1`) |
+| `canMoveLate` | customer views only: `POST /tokens/:id/late` is allowed right now (3.3). Show "Running late? Move me to the next turn" when `true` |
+| `lateOffer` | customer views only, on a token that ran late: its latest turn offer, `{ "status": "open", "expiresAt": ISO }`, `{ "status": "taken", "endedReason": "taken" }` or `{ "status": "ended", "endedReason": "nobody" \| "arrived" \| "cancelled" \| "given" }` (also `ended` / `nobody` when nobody else was waiting); `null` otherwise |
+| `offer` | customer views: on a token currently offered someone's turn, `{ expiresAt, turnAt, businessName }` (`turnAt` = the time they would get), else `null`. Business views: on a late token with an open offer, `{ offeredToName, expiresAt }`, else `null` |
 | `recommendation` | string \| null: advice for the business type, copied at booking (e.g. "Please reach 10 minutes before your slot and bring all your previous reports and prescriptions.") |
 | `confirmedAt?, arrivedAt?, calledAt?, completedAt?, skippedAt?, noShowAt?, rescheduledAt?, cancelledAt?, cancelledBy?, cancellationReason?, alertSentAt?, createdAt, updatedAt` | transition times |
 | `isExpired` | still active but its day has passed (never served); show it under history |
 | `businessDetails` | public business shape, or `null` |
 | `live` | for today's tokens in the line or being served, otherwise `null`: `{ currentToken, isPaused, slotStart, slotEnd, peopleAhead, estimatedWaitMinutes, leaveInMinutes, isYourTurn, isAlmostYourTurn }` (`isAlmostYourTurn` = `peopleAhead ≤ TURN_ALERT_AHEAD`) |
 | `customer` | business views only: `{_id, name, mobile, myTurnId}` or `null` for walk-ins |
+
+New fields and notification types may be added over time: clients ignore what they don't know.
 
 Example (customer view, abbreviated):
 
@@ -449,19 +461,28 @@ Example (customer view, abbreviated):
 **POST `/businesses/:businessId/tokens` — 201**
 
 ```json
-{"type":"queue","idempotencyKey":"UUID"}
-{"type":"queue","slotStart":"11:20","idempotencyKey":"UUID","latitude":12.948,"longitude":77.625}
+{"type":"queue","idempotencyKey":"UUID","latitude":12.948,"longitude":77.625}
 {"type":"appointment","day":"2026-10-06","slotStart":"2026-10-06T04:30:00Z","note":"Optional, ≤500 characters","idempotencyKey":"UUID"}
 ```
 
-`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token takes a **time slot** (section 2.1): `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) may be **any free slot** of that day, gaps included; without it the token takes the earliest free slot. Booking for **today** needs the business to be available now (`availableNow`, section 2); later days only need an open day. Optional `latitude`/`longitude` (JSON numbers, both or neither) are the customer's current location for the travel time (default: the profile location). Token numbers stay sequential in booking order; every token gets a `tokenCode`. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`, `tokenCode`, travel, `leaveBy` and `recommendation`:
+`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token takes a **time slot** (section 2.1):
+
+- **Join Queue (`type: queue`) has no time picker: the server places the token.** With now = the server clock and `free` = today's free slots starting at or after now:
+  - `queueWaitMinutes` = minutes until `free[0]` starts (0 if it starts now);
+  - `travelMinutes` from the sent `latitude`/`longitude`, else the profile location (Google Routes, falling back to the straight-line estimate); 0 without either;
+  - target = now + `queueWaitMinutes` + `travelMinutes` + **2 minutes** (`QUEUE_BUFFER_MINUTES`);
+  - the token gets the **first free slot starting at or after the target**; `waitMinutes` = minutes until it starts ("Your turn in about N min").
+
+  Example: the next free turn is in 10 min and travel is 10 min, so the target is 22 min from now; with 10-minute slots the first free start at or after that is 30 min away. The token stores `queueEstimate` (the four numbers) and the travel fields. **`slotStart` / `slot` are accepted and ignored for queue tokens** (older app versions still send them); a retry with the same key returns the same token. No free slot at or after the target → `409 NO_SLOTS_LEFT` "No queue turns are left today. Book an appointment for another day." (with `details.availability`).
+- **Book Appointment:** `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) may be **any free slot** of that day, gaps included; without it the token takes the earliest free slot. Booking for **today** needs the business to be available now (`availableNow`, section 2); later days only need an open day. Optional `latitude`/`longitude` (JSON numbers, both or neither) are the customer's current location for the travel time (default: the profile location). Token numbers stay sequential in booking order; every token gets a `tokenCode`. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`, `tokenCode`, travel, `leaveBy` and `recommendation`:
 
 ```json
 {"success":true,"data":{"_id":"…","type":"queue","serviceDay":"2026-10-05","tokenCode":"TKN910MT","tokenNumber":9,"tokenLabel":"A9","status":"waiting",
   "slot":"11:20","slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","isWalkIn":false,
-  "distanceMeters":2400,"travelMinutes":12,"travelSource":"google","travelComputedAt":"2026-10-05T04:30:00.000Z","leaveBy":"2026-10-05T05:28:00.000Z",
+  "distanceMeters":2400,"travelMinutes":12,"travelSource":"google","travelComputedAt":"2026-10-05T04:30:00.000Z","leaveBy":"2026-10-05T05:36:00.000Z",
+  "queueEstimate":{"queueWaitMinutes":60,"travelMinutes":12,"bufferMinutes":2,"waitMinutes":80},"lateAt":null,"lateMoves":0,"canMoveLate":false,"lateOffer":null,"offer":null,
   "recommendation":"Please reach 10 minutes before your slot so you don't lose your turn.","…":"…",
-  "live":{"currentToken":null,"isPaused":false,"slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","peopleAhead":8,"estimatedWaitMinutes":140,"leaveInMinutes":130,"isYourTurn":false,"isAlmostYourTurn":false}}}
+  "live":{"currentToken":null,"isPaused":false,"slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","peopleAhead":8,"estimatedWaitMinutes":80,"leaveInMinutes":66,"isYourTurn":false,"isAlmostYourTurn":false}}}
 ```
 
 Slot errors carry the day's fresh availability (the `GET …/slots` object) so the app can re-render the choices at once:
@@ -470,7 +491,7 @@ Slot errors carry the day's fresh availability (the `GET …/slots` object) so t
 {"success":false,"error":{"code":"SLOT_TAKEN","message":"That time slot has just been booked. Please pick another free slot.","details":{"availability":{"date":"2026-10-05","next":[{"start":"11:30","end":"11:40","startAt":"…","endAt":"…"},"…"],"…":"…"}},"requestId":"…"}}
 ```
 
-Two simultaneous bookings never get the same slot: a "take the next slot" booking that loses a race is moved to the following slot automatically; one for a specific `slotStart` gets `SLOT_TAKEN`. Reuse the same `idempotencyKey` on retries: the same request returns the original token (status 201); different inputs with that key → `409 IDEMPOTENCY_MISMATCH`.
+Two simultaneous bookings never get the same slot: a queue join or a "take the next slot" booking that loses a race is placed again with fresh availability automatically; one for a specific `slotStart` gets `SLOT_TAKEN`. Reuse the same `idempotencyKey` on retries: the same request returns the original token (status 201); different inputs with that key → `409 IDEMPOTENCY_MISMATCH`.
 
 | status | code | message |
 |---|---|---|
@@ -482,11 +503,24 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 | 409 | `BUSINESS_CLOSED` | This business is closed today. / …closed on that date. Please pick another day. (no sessions that day) |
 | 422 | `DAY_REQUIRED` | appointment without `day` (or an ISO `slotStart`) |
 | 422 | `INVALID_DAY` | appointments: today and the next two days only |
-| 409 | `SLOT_TAKEN` | `slotStart` is already booked (status `taken`); `details.availability` |
-| 409 | `SLOT_UNAVAILABLE` | `slotStart` is off the 10-minute grid, past, outside the sessions or not on a bookable day; `details.availability` |
-| 409 | `NO_SLOTS_LEFT` | no slot left that day (full, or every session is over); `details.availability` |
+| 409 | `SLOT_TAKEN` | appointments: `slotStart` is already booked (status `taken`); `details.availability` |
+| 409 | `SLOT_UNAVAILABLE` | appointments: `slotStart` is off the 10-minute grid, past, outside the sessions or not on a bookable day; `details.availability` |
+| 409 | `NO_SLOTS_LEFT` | queue: No queue turns are left today. Book an appointment for another day. (no free slot at or after the placement target). Appointments: All time slots for this day are booked. Please pick another day. / Booking has closed for this day. Please pick another day. `details.availability` |
 | 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (one active token per customer per business per service day) |
 | 403 | `SUBSCRIPTION_REQUIRED` | only when `REQUIRE_SUBSCRIPTION=true` |
+
+**GET `/businesses/:businessId/queue/estimate[?latitude=&longitude=]`** (signed in; `lat`/`lng` aliases; both or neither) — what Join Queue would give the caller **now**, computed exactly as joining (above), for the join page's "Your estimate" box (refresh it every 60 s):
+
+```json
+{"queueWaitMinutes":10,"travelMinutes":10,"distanceMeters":2300,"travelSource":"google","bufferMinutes":2,
+ "waitMinutes":30,"turnAt":"2026-10-05T07:00:00.000Z","slot":"12:30","leaveBy":"2026-10-05T06:48:00.000Z",
+ "peopleAhead":3,"locationUsed":"device"}
+```
+
+- `locationUsed`: `device` (coordinates sent), `profile` (the profile location) or `none` (neither, or the business has no location). With `none`, travel counts as 0 and `travelMinutes`, `distanceMeters`, `travelSource` are `null` (show "Add your location to include travel time").
+- Travel uses Google Routes with the straight-line fallback (Google answers are cached 5 minutes per place, so polling from the same place does not call Google again).
+- `turnAt` / `slot`: the slot joining would get (ISO, `"HH:MM"`); `waitMinutes`: minutes until it ("Your turn in about 30 min"); `leaveBy` = `turnAt − travelMinutes − 2 min` (travel 0 with `none`), never `null` ("Leave now" once it has passed); `peopleAhead`: tokens in the line before that slot + 1 if someone is being served.
+- Errors are exactly those of joining, with the same messages (table above): `404 BUSINESS_UNAVAILABLE`, `409 NOT_ACCEPTING_TOKENS`, `409 QUEUE_PAUSED`, `409 BUSINESS_CLOSED`, `409 NOT_AVAILABLE`, `409 NO_SLOTS_LEFT`. It does not check the membership or an existing token.
 
 **GET `/tokens/mine?page=1&limit=20[&latitude=&longitude=]`**: `{ active: [token], history: {items: [token], total, page, limit} }`. `active` (up to 50, by day then slot time, each with `live`) feeds the Active/Upcoming tabs (Active = `type: queue` or today; Upcoming = later days); `history` (newest first) holds completed, cancelled, skipped, no-show and expired tokens.
 
@@ -494,25 +528,26 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 
 **Travel refresh** (both endpoints): with `latitude`/`longitude` (aliases `lat`/`lng`; both or neither) the server recomputes the travel fields of the caller's own active tokens whose travel is older than 60 seconds and stores them. Google answers are cached for 5 minutes per (origin rounded to about 100 m, business), so polling from the same place makes no extra Google calls. The business's view never refreshes it.
 
-**POST `/tokens/:tokenId/cancel`**: `{ "reason": "optional" }`. Own token only (`403 FORBIDDEN`); `409 INVALID_STATE` once called ("You are already being served.") or finished. Cancelling frees the day, so the customer may book again (new number).
+**POST `/tokens/:tokenId/cancel`**: `{ "reason": "optional" }`. Own token only (`403 FORBIDDEN`); `409 INVALID_STATE` once called ("You are already being served.") or finished. Cancelling frees the day, so the customer may book again (new number). A customer running late who cancels ends their open turn offer (`cancelled`); a customer being offered a turn who cancels counts as declining it (3.3).
 
-**POST `/tokens/:tokenId/reschedule` (Change slot, by the token's own customer)**: same route and body as the business's reschedule (3.2): `{ "day": "2026-10-05", "slotStart": "11:30" }` (`day` required; `slotStart` "HH:MM" or ISO, or the older `slot`; leave both out for the day's earliest free slot). When the caller is the token's customer it is a slot change and returns the **customer** token view (like cancel); anyone else goes through the business reschedule (owner or staff; other accounts `403 FORBIDDEN`).
+**POST `/tokens/:tokenId/reschedule` (Change slot, by the token's own customer; appointments only)**: same route and body as the business's reschedule (3.2): `{ "day": "2026-10-05", "slotStart": "11:30" }` (`day` required; `slotStart` "HH:MM" or ISO, or the older `slot`; leave both out for the day's earliest free slot). When the caller is the token's customer it is a slot change and returns the **customer** token view (like cancel); anyone else goes through the business reschedule (owner or staff; other accounts `403 FORBIDDEN`).
 
-- **Who and when:** own token only, while `pending`, `waiting`, `confirmed` or `arrived` and its day has not passed. The business must be approved and taking tokens.
-- **Day rules (as for booking):** a queue token (`type: queue`) stays on **today**, and needs the queue not paused, an open day and `availableNow`; an appointment can move to today … today + 2 (an open day; today also needs `availableNow`).
+- **Queue tokens can't change their slot:** `409 QUEUE_TOKEN_NO_SLOT` "Queue tokens get the next turn automatically. If you can't make it, use Running late." Hide Change slot for `type: queue` and offer Running late (3.3).
+- **Who and when:** own appointment only, while `pending`, `confirmed` or `arrived` and its day has not passed. The business must be approved and taking tokens.
+- **Day rules (as for booking):** today … today + 2 (an open day; today also needs `availableNow`).
 - **The new slot:** any free slot of that day (the token's own slot does not count as booked); its current slot is `409 SAME_SLOT`. Slot errors carry `details.availability` as for booking. The customer may not already hold another active token at this business that day.
-- **After the change:** a queue token keeps its status (`waiting`, or `arrived`: same day, already there). An appointment goes back to `pending` (`confirmedAt` cleared) for the business to confirm the new time; an `arrived` appointment moved within the same day stays `arrived`, moved to another day it is `pending` with `arrivedAt` cleared. `rescheduledAt` is set and the turn alert is re-armed (`alertSentAt` cleared). Another day gives a number from that day's sequence and keeps the `tokenCode` unless that day uses it.
-- **Notification to the owner** (not the customer): appointment → `booking` "Appointment moved" ("Asha moved token TKN910MT to 2026-10-06 at 11:30. Please confirm the new time."); queue token → `queue` "Slot changed" ("Asha moved token TKN910MT to 11:30."). Times are the slot's `"HH:MM"`, as in the other queue notifications.
+- **After the change:** the appointment goes back to `pending` (`confirmedAt` cleared) for the business to confirm the new time; an `arrived` appointment moved within the same day stays `arrived`, moved to another day it is `pending` with `arrivedAt` cleared. `rescheduledAt` is set and the turn alert is re-armed (`alertSentAt` cleared). Another day gives a number from that day's sequence and keeps the `tokenCode` unless that day uses it.
+- **Notification to the owner** (not the customer): `booking` "Appointment moved" ("Asha moved token TKN910MT to 2026-10-06 at 11:30. Please confirm the new time."). Times are the slot's `"HH:MM"`, as in the other queue notifications.
 
 | status | code | message |
 |---|---|---|
 | 403 | `FORBIDDEN` | another customer's token (from the business access check) |
+| 409 | `QUEUE_TOKEN_NO_SLOT` | Queue tokens get the next turn automatically. If you can't make it, use Running late. |
 | 404 | `BUSINESS_UNAVAILABLE` | This business is not taking tokens (not approved) |
 | 409 | `INVALID_STATE` | You are already being served. (`called`) / This booking can no longer be changed. (finished, cancelled, or its day has passed) |
 | 409 | `NOT_ACCEPTING_TOKENS` | This business is not accepting tokens right now. |
-| 422 | `INVALID_DAY` | Queue tokens are for today. To come another day, book an appointment. / Appointments can be booked for today and the next two days. |
-| 409 | `QUEUE_PAUSED` | The queue is paused right now. Please try again in a little while. (queue tokens) |
-| 409 | `BUSINESS_CLOSED` | This business is closed today. / This business is closed on that date. Please pick another day. |
+| 422 | `INVALID_DAY` | Appointments can be booked for today and the next two days. |
+| 409 | `BUSINESS_CLOSED` | This business is closed on that date. Please pick another day. |
 | 409 | `NOT_AVAILABLE` | This business is not available right now. Please try again later or book for another day. (a move to today) |
 | 409 | `SAME_SLOT` | This is already your slot. |
 | 409 | `SLOT_TAKEN` | That time slot has just been booked. Please pick another free slot. (a concurrent clash: "…Please pick another one."); `details.availability` |
@@ -520,7 +555,7 @@ Two simultaneous bookings never get the same slot: a "take the next slot" bookin
 | 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (another active token that day) |
 | 409 | `TOKEN_CODES_EXHAUSTED` | another day with all 1000 codes used |
 
-**POST `/tokens/:tokenId/arrive`**: "I have reached" by the customer (notifies the owner) — or Mark Arrived when called by the owner/staff. Today's `waiting`/`confirmed` tokens only (`pending` → `409 INVALID_STATE` "The business has not confirmed this appointment yet.").
+**POST `/tokens/:tokenId/arrive`**: "I have reached" by the customer (notifies the owner) — or Mark Arrived when called by the owner/staff. Today's `waiting`/`confirmed` tokens only (`pending` → `409 INVALID_STATE` "The business has not confirmed this appointment yet."). A customer running late who arrives ends their open turn offer (`endedReason: arrived`).
 
 **GET `/businesses/:businessId/queue`** — queue stats, cheap enough to poll every 10–15 s (there is no push stream; poll while the screen is visible and refetch after each action):
 
@@ -541,7 +576,9 @@ Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 P
 
 **GET `/businesses/:businessId/tokens`**: query `day` (default today) or a `from`/`to` day range, `status` (one status or a comma list, e.g. `waiting,arrived`), `code` (a token code like `TKN910MT`, case-insensitive; searches every day unless `day`/`from`/`to` is given; `422` for another format), `page`, `limit` (≤500, default 200). Sorted by day, then slot time, then number. Returns `{ items: [token, business view], total, page, limit, day, queue }` (`day` is `null` for ranges; `queue` = queue stats). Drives Manage Queue (today, active statuses), Biz Appointments (Today / Upcoming = `from` tomorrow / Past = `to` yesterday) and history.
 
-**POST `/businesses/:businessId/queue/next`** — Call Next: `{ completed: token|null, called: token|null, queue }`. Completes whoever is being served, then calls the first in line and sets `currentToken`. When nobody is waiting but someone was being served, that customer is completed and `called` is `null`. Errors: `409 QUEUE_PAUSED`, `409 QUEUE_EMPTY` ("Nobody is waiting in the queue right now.").
+**POST `/businesses/:businessId/queue/next`** — Call Next: `{ completed: token|null, called: token|null, queue }`. Completes whoever is being served, then calls the first in line and sets `currentToken`. When the first in line is **running late with an open turn offer**, it is skipped: its turn is given to the next in line (as give turn below: the two swap slots, the offer ends with `given`, the next one is called), so the usual button does the sensible thing. When nobody is waiting but someone was being served, that customer is completed and `called` is `null`. Errors: `409 QUEUE_PAUSED`, `409 QUEUE_EMPTY` ("Nobody is waiting in the queue right now.").
+
+**POST `/tokens/:tokenId/give-turn`** — `{ "toTokenId": "<token id>" }`: "Give this turn to…". `tokenId` is the token whose turn is given away: the one being called or the first in line today (usually a customer running late); `toTokenId` is any other token in today's line (`waiting`, `confirmed`, `arrived`; walk-ins included). The two swap `slot`/`slotStart`/`slotEnd` (numbers and codes stay), any open offer of `tokenId` ends (`given`), a called `tokenId` goes back to the line (`waiting`, or `confirmed` for an appointment), then `toTokenId` is called as with `/call` (whoever else is being served is completed). The customer of `tokenId` gets booking "Your new time" ("Rawat Care Clinic gave your turn to another customer. Your new time is 12:52 PM. Token TKN910MT."); the other gets turn "It's your turn now". Returns `{ "given": token, "called": token }` (business views). Errors: `409 INVALID_STATE` ("Only the customer being called or first in line can give their turn to someone else."), `422 INVALID_TOKEN` ("Choose another customer in today's line." — not another token of this business in today's line, or the same token), `422 VALIDATION_ERROR` without `toTokenId`.
 
 **POST `/businesses/:businessId/queue/pause`**: `{ "paused": true }` or `false` → queue stats.
 
@@ -553,7 +590,7 @@ Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 P
 
 → token (business view, `isWalkIn: true`, `tokenCode`, `slot`/`slotStart`/`slotEnd`, `recommendation`; travel fields `null`). It shares the online timeline: without `slotStart` it takes the earliest free slot; `slotStart` may be any free slot, so an offline patient can go into a gap (`409 SLOT_TAKEN` / `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` with `details.availability`, as for customers). Today by default → `waiting`, `type: queue`; another bookable `day` (today + 2) → `confirmed`, `type: appointment` (`422 INVALID_DAY`, `409 BUSINESS_CLOSED`). Allowed while paused or switched off (`isAvailable: false`).
 
-**POST `/tokens/:tokenId/call`** (Call / Recall), **`/complete`**, **`/skip`**, **`/no-show`**, **`/confirm`**, **`/reject`** — no body; each returns the token (business view). Rules in the transition table.
+**POST `/tokens/:tokenId/call`** (Call / Recall), **`/complete`**, **`/skip`**, **`/no-show`**, **`/confirm`**, **`/reject`** — no body; each returns the token (business view). Rules in the transition table. Calling a customer who is running late ends their open turn offer (`arrived`); skip and no-show end it too (`cancelled`). Pending appointment requests are handled with **confirm**, **reschedule** (Change time, below) and **reject**.
 
 **POST `/tokens/:tokenId/reschedule`**: `{ "day": "2026-10-06", "slot": "11:30" }` (or `slotStart`; leave both out for the day's earliest free slot) for `pending`/`confirmed` appointments; any free slot of the new day (the token's own slot does not count as booked; availability is not required). The token is then `confirmed` and the customer gets booking "Appointment rescheduled"; the business view is returned. Moving to another day gives the token a number from that day's sequence and keeps its `tokenCode` unless that day already uses it (then a new one). Errors: `409 INVALID_STATE` ("Only pending or confirmed appointments can be rescheduled."), `422 INVALID_DAY` ("Appointments can be moved to today or the next two days."), `409 BUSINESS_CLOSED`, the slot errors with `details.availability`, `409 TOKEN_ALREADY_ACTIVE`. When the caller is the token's **own customer**, the same route is the customer's Change slot instead (3.1).
 
@@ -581,6 +618,42 @@ Walk-ins are grouped by name (`key` = `walk-in:<name>`, `customer: null`). `visi
 ```
 
 `avgWaitMinutes` = mean of `calledAt − createdAt` for queue tokens called in the range; `avgServiceMinutes` = mean of `completedAt − calledAt`; both `null` without data (show `configuredAvgServiceMinutes`, or "No data yet"). `busiestHours` = top 5 local hours by tokens issued. `daily` drives the weekly bar chart.
+
+### 3.3 Running late and turn offers
+
+"It's my turn but I'm not there yet": the customer taps **Running late** and their turn is offered to the next people in the line, one at a time. Constants (`queue.logic.js`): `OFFER_MINUTES = 3`, `LATE_MOVES_PER_TOKEN = 1`.
+
+**POST `/tokens/:tokenId/late`** — no body; the token's customer only (`403 FORBIDDEN`). Returns the customer view (with `lateMoves`, `lateAt`, `lateOffer`). `canMoveLate` on the customer view says whether it is allowed now:
+
+- today's token, `type: queue` or a `confirmed` appointment;
+- `called`, or first in line (`line[0]`: next after whoever is being served);
+- not checked in (`arrived`, or called after arriving);
+- not used before (`lateMoves < 1`).
+
+| status | code | message |
+|---|---|---|
+| 403 | `FORBIDDEN` | another customer's token |
+| 409 | `LATE_NOT_ALLOWED` | You can only move once per token. |
+| 409 | `LATE_NOT_ALLOWED` | You can do this when it's nearly your turn. (not called nor first in line; a pending appointment) |
+| 409 | `LATE_NOT_ALLOWED` | You're already checked in. |
+| 409 | `LATE_NOT_ALLOWED` | This booking can no longer be changed. (finished, or another day) |
+
+Effect (one queue change): `lateMoves` + 1, `lateAt` = now; a `called` token goes back to `waiting` (queue) / `confirmed` (appointment), `calledAt` is cleared and "Now serving" stops pointing at it (`currentToken` → `null`). The first **candidate** gets an open offer for 3 minutes. Candidates, in call order after the late token: tokens in today's line (`waiting`, `confirmed`, `arrived`) that have an account (walk-ins can't answer; the business can give them the turn) and have not declined this offer.
+
+- With a candidate: candidate → `offer` "A turn is free now" ("A turn at Rawat Care Clinic is free now. Do you want it? You have 3 minutes.", `resourceId` = the candidate's own token); late customer → `booking` "Running late noted" ("We're offering your turn to the next person. If they take it, you get their time."); owner → `queue` "Running late" ("Asha (TKN910MT) is running late. Offering the turn to the next person.").
+- Without one: no offer; late customer → `booking` "Your place is kept" ("Nobody else is waiting, so your place is kept. Please come as soon as you can."); the move is still used and `lateOffer` reads `{ "status": "ended", "endedReason": "nobody" }`.
+
+**POST `/tokens/:tokenId/offer/accept`** — `tokenId` = the candidate's own token (their customer only, `403 FORBIDDEN`). Needs an open, unexpired offer to that token, with both tokens still in the line; otherwise `409 OFFER_GONE` "This turn has already been taken or the offer has ended." (also for a tap after `expiresAt`, even before the sweeper runs, and for the loser of two racing accepts). The two tokens **swap** `slot`, `slotStart`, `slotEnd` (`tokenNumber` and `tokenCode` stay): the taker gets the late customer's time and the late customer gets the taker's. The offer becomes `taken` (`takenBy`, `endedReason: taken`); the late token gets `rescheduledAt` (its Live updates show "Slot changed") and its turn alert is re-armed. Late customer → `booking` "Your new time" ("Riya took your turn. Your new time is 12:52 PM. Token TKN910MT."); taker → `turn` "You're next" ("You're next at Rawat Care Clinic. Please head there now."; this is the taker's turn alert, so no "It's almost your turn" follows); owner → `queue` "Turn swapped" ("Riya took Asha's turn."). Returns the taker's customer view.
+
+**POST `/tokens/:tokenId/offer/decline`** — same caller rules: "Keep my time". The candidate keeps their time and the offer moves to the next candidate (new `offeredTo`, `offeredAt`, `expiresAt` = now + 3 min, and an `offer` notification to them). With no candidate left the offer ends (`ended`, `nobody`) and the late customer gets `booking` "Your place is kept" ("Nobody could take your turn. Please come as soon as you can."). Returns the candidate's customer view. An expired or ended offer → `409 OFFER_GONE`.
+
+**No answer:** an in-process sweeper in each API instance (started by `src/server.js`, every 30 s) moves on every open offer whose `expiresAt` has passed, as a decline by the current candidate. Each move is one conditional update on `{ _id, status: "open", offeredTo: <current>, expiresAt: { $lt: now } }` inside the queue change, so several instances never move one offer twice. A candidate who cancels their token also counts as declining.
+
+**Offers end** when the late customer arrives (`arrived`), is called after all (`arrived`), cancels, is skipped or marked no-show (`cancelled`), or their turn is given away (`given`: give-turn or Call Next). No notification is sent for these.
+
+**Where clients see it:** the late token's customer view has `lateOffer` (status strip: open "Offering your turn to the next person…", taken "Your new time is …", ended "Your place is kept…"); the candidate's views (`GET /tokens/:id`, `GET /tokens/mine`) have `offer: { expiresAt, turnAt, businessName }` until it expires; the business token list has `lateAt` and `offer: { offeredToName, expiresAt }` on the late row. Without push (Android has none yet), offers are seen only while the app is open, and the 3-minute timer moves the offer on.
+
+**`TurnOffer` record:** `business`, `serviceDay`, `lateToken`, `slotStart` (the late token's slot when it started), `status` (`open | taken | ended`), `offeredTo`, `offeredAt`, `expiresAt`, `declined[]` (declined or timed out), `takenBy`, `endedReason` (`taken | nobody | arrived | cancelled | given`), timestamps; at most one open offer per late token (partial unique index).
 
 ## 4. Membership checkout
 
@@ -724,6 +797,7 @@ Each item is the **public provider shape**, used everywhere a provider is shown 
 | `timezone` | string | IANA, e.g. `Asia/Kolkata` |
 | `nextSlotAt` | string \| null | ISO time of the earliest **future `available`** slot, or `null` when there is none. Booked and cancelled slots never count. Always present. |
 | `distanceMeters` | number | only when the request sent coordinates |
+| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes }` (Join Queue placement, section 3.1) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0 |
 
 Field order in the JSON is not guaranteed. Example search response:
 
@@ -874,7 +948,7 @@ Provider type must exist. Shared provider onboarding currently requires certific
 
 **GET `/notifications`**: paginated own in-app notifications, newest first. Optional filters: `unreadOnly=true`, `type` (e.g. `broadcast`), `resourceId` (e.g. a token id: the Live Queue screen shows the latest `broadcast` notifications for its token).
 
-Queue notification types (`resourceId` = token id): `booking` (You joined the queue, Booking requested, Appointment confirmed / declined / rescheduled; to owners: New appointment request, Appointment moved — a customer changed an appointment's slot and it waits for confirmation again), `turn` (It's your turn now, You are being called again, It's almost your turn), `queue` (Your token was skipped, Marked as no-show; to owners: Customer has arrived, Token cancelled, Slot changed — a customer moved a queue token to another slot today), `broadcast` (title = business name). Open the Turn Alert sheet for `turn` notifications; route others to the token's Live Queue.
+Queue notification types (`resourceId` = token id): `booking` (You joined the queue, Booking requested, Appointment confirmed / declined / rescheduled, Running late noted, Your place is kept, Your new time; to owners: New appointment request, Appointment moved — a customer changed an appointment's slot and it waits for confirmation again), `turn` (It's your turn now, You are being called again, It's almost your turn, You're next), `offer` (A turn is free now: someone's turn is offered to this token for 3 minutes; `resourceId` = the offered customer's own token), `queue` (Your token was skipped, Marked as no-show; to owners: Customer has arrived, Token cancelled, Running late, Turn swapped; older records may have Slot changed), `broadcast` (title = business name). Open the Turn Alert sheet for `turn` notifications; route `offer` and the others to the token's Live Queue (an `offer` record from before this release may point at a coupon: if the token is not found, stay in the inbox). Membership coupon notifications now use type `coupon` ("An offer for you", `resourceId` = the coupon id). Unknown types must not break the inbox.
 
 **PATCH `/notifications/:notificationId/read`**: mark an owned notification read. Other accounts' IDs return 404. Clients refresh on open and rely on push (section 11) for new ones.
 
@@ -918,9 +992,9 @@ Run the worker as a separately supervised process/container with the same MongoD
 
 The worker claims jobs atomically, recovers expired two-minute processing leases, retries transient failures with exponential backoff up to five attempts, records successful token hashes, and removes invalid/expired tokens. Jobs without active registered devices are `skipped`; they remain in the inbox but are not retroactively pushed after device registration. `sent` means FCM accepted delivery, not that the user saw it. Terminal `failed` jobs remain inspectable in MongoDB; there is no automatic retry after the attempt limit. Older notifications without queue fields are not automatically pushed.
 
-Delivery is at least once: a crash after FCM accepts a message but before MongoDB records success can cause a duplicate push. Clients should deduplicate on `data.notificationId`. Push content is generic and excludes medical details/cancellation reasons; fetch the authenticated inbox for the actual message. Exception: `turn` notifications are sent with high Android priority and their title as the body (titles carry no business or health details), and every push carries `data.type` and `data.resourceId` (the token id) so the app can open the Turn Alert or Live Queue directly. Turn pushes are skipped for users with `preferences.turnAlerts=false`. Logging out/unregistering cannot recall a push already handed to FCM. Scheduled reminders and email are not included; SMS is used only for login codes.
+Delivery is at least once: a crash after FCM accepts a message but before MongoDB records success can cause a duplicate push. Clients should deduplicate on `data.notificationId`. Push content is generic and excludes medical details/cancellation reasons; fetch the authenticated inbox for the actual message. Exception: `turn` and `offer` notifications are time-critical: they are sent with high Android priority and their title as the body (titles carry no business or health details, e.g. "A turn is free now"), and every push carries `data.type` and `data.resourceId` (the token id) so the app can open the Turn Alert or Live Queue directly. Turn pushes are skipped for users with `preferences.turnAlerts=false`. Logging out/unregistering cannot recall a push already handed to FCM. Scheduled reminders and email are not included; SMS is used only for login codes.
 
-Events include welcome/profile prompt, membership purchase, appointment booking/cancellation, doctor review, offers, staff access and role changes. New doctor applications notify every active account whose role grants `providers.review`; patient cancellations notify the doctor as well as the patient.
+Events include welcome/profile prompt, membership purchase, appointment booking/cancellation, doctor review, coupons (`coupon`), staff access and role changes. New doctor applications notify every active account whose role grants `providers.review`; patient cancellations notify the doctor as well as the patient.
 
 Reference: [Firebase Admin messaging](https://firebase.google.com/docs/cloud-messaging/send/admin-sdk).
 

@@ -1,4 +1,4 @@
-import { make, ref } from './common.js';
+import { Schema, make, ref } from './common.js';
 
 // Queue token (the prototype's "appointment"). `serviceDay` is the business-local day ("YYYY-MM-DD") the token is for;
 // numbers run 1, 2, 3… per business per service day (in booking order). `active` mirrors ACTIVE_STATUSES so the unique
@@ -15,6 +15,12 @@ export const TOKEN_STATUSES = [
   'no_show',
   'cancelled',
 ];
+
+// Queue tokens: how the slot was chosen at join (queue.logic.queuePlacement), in minutes. A snapshot, never recomputed.
+const queueEstimate = new Schema(
+  { queueWaitMinutes: Number, travelMinutes: Number, bufferMinutes: Number, waitMinutes: Number },
+  { _id: false },
+);
 
 export const Token = make(
   'Token',
@@ -40,6 +46,7 @@ export const Token = make(
     travelMinutes: Number,
     travelSource: { type: String, enum: ['google', 'estimate'] },
     travelComputedAt: Date,
+    queueEstimate: { type: queueEstimate, default: undefined },
     recommendation: String,
     note: String,
     idempotencyKey: String,
@@ -54,6 +61,9 @@ export const Token = make(
     cancelledBy: ref('User'),
     cancellationReason: String,
     alertSentAt: Date,
+    // "Running late" (POST /tokens/:id/late): when the customer last used it and how many times (see TurnOffer).
+    lateAt: Date,
+    lateMoves: { type: Number, default: 0 },
   },
   [
     [{ business: 1, serviceDay: 1, tokenNumber: 1 }, { unique: true }],

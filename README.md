@@ -101,12 +101,13 @@ The queue module is split by who uses it. `queue.controller.js` imports only the
 | File | Contents |
 | --- | --- |
 | `queue.views.js` | What the endpoints return: `queueStats` and token records (live position, travel, business card) |
-| `booking.service.js` | Join Queue / Book Appointment and walk-ins: slot choice, token number and code |
-| `customer.service.js` | My Bookings, token detail with travel refresh, cancel, arrive |
-| `queue-actions.service.js` | Running the queue: Call Next, call/recall, complete/skip/no-show/confirm/reject, reschedule, pause, availability, broadcast |
+| `booking.service.js` | Join Queue (server placement) / Book Appointment, walk-ins and the Join Queue estimate: slot choice, token number and code |
+| `turn-offers.service.js` | Running late, turn offers (accept / decline) and the in-process sweeper for unanswered offers (started by `src/server.js`) |
+| `customer.service.js` | My Bookings, token detail with travel refresh, cancel, change slot (appointments), arrive |
+| `queue-actions.service.js` | Running the queue: Call Next, call/recall, give turn, complete/skip/no-show/confirm/reject, reschedule, pause, availability, broadcast |
 | `business-reads.service.js` | Token lists, customers and analytics for the business |
-| `queue.shared.js` | Database helpers the files above share (live tokens, notifications and turn alerts, the serialized `queueChange`, slot picking) |
-| `queue.logic.js` | Pure rules without the database: statuses, call order, position and wait, token codes |
+| `queue.shared.js` | Database helpers the files above share (live tokens, notifications and turn alerts, the serialized `queueChange`, slot picking and queue placement, slot swaps, ending turn offers) |
+| `queue.logic.js` | Pure rules without the database: statuses, call order, position and wait, queue placement, running-late eligibility, token codes |
 
 ### Legacy modules
 

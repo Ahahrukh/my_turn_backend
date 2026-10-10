@@ -198,7 +198,8 @@ export async function saveResource(actor, model, action, input, resourceId) {
       await Notification.create(
         record.assignedUsers.map((user) => ({
           user,
-          type: 'offer',
+          // `offer` is the queue's turn offer (resourceId = a token id), so coupons use their own type.
+          type: 'coupon',
           title: 'An offer for you',
           message: `Use coupon ${record.code} on an eligible membership before ${record.endsAt.toISOString()}.`,
           resourceId: String(record._id),

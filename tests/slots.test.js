@@ -45,6 +45,8 @@ const fails = (res, status, code) => {
 };
 const book = (user, body = {}) =>
   post(`/businesses/${business._id}/tokens`, user, { idempotencyKey: randomUUID(), ...body });
+// Queue tokens are placed by the server, so a customer choosing a time books an appointment for today.
+const bookAt = (user, slotStart) => book(user, { type: 'appointment', day: DAY, slotStart });
 const walkIn = (body = {}) =>
   post(`/businesses/${business._id}/walk-ins`, owner, { customerName: 'Offline Patient', ...body });
 const slots = (date = DAY) => get(`/businesses/${business._id}/slots?date=${date}`, users[0]).then(ok);
@@ -209,47 +211,54 @@ test('online and offline share one timeline; offline patients and customers can 
     ['10:30', '11:10', '12:00', '12:10'].map((t) => statusOf(view, t)),
     ['taken', 'free', 'taken', 'free'],
   );
-  // A customer without a choice takes the earliest free slot; another picks the gap before 12:00.
+  // A customer joining the queue is placed by the server: the first free slot (11:10) is 70 min away, + 2 min buffer
+  // (no location) → the first free slot at or after 11:12 is 11:20. Another customer books the gap before 12:00.
   const online = ok(await book(users[0]), 201);
   assert.deepEqual(
     [online.slot, online.slotEnd, online.tokenNumber, online.status],
-    ['11:10', '2026-10-05T05:50:00.000Z', 9, 'waiting'],
+    ['11:20', '2026-10-05T06:00:00.000Z', 9, 'waiting'],
   );
-  assert.equal(ok(await book(users[1], { slotStart: '11:50' }), 201).slot, '11:50');
+  const appointment = ok(await bookAt(users[1], '11:50'), 201);
+  assert.deepEqual([appointment.slot, appointment.status], ['11:50', 'pending']);
+  ok(await post(`/tokens/${appointment._id}/confirm`, owner));
   view = await slots();
-  assert.equal(view.next[0].start, '11:20');
+  assert.equal(view.next[0].start, '11:10');
   assert.equal(view.remainingToday, 36 - 10);
   const list = ok(await get('/businesses?q=slot%20clinic', users[2]));
   const card = list.items[0];
   assert.deepEqual(
     [card.availability.nextSlot.start, card.availability.lastBooked.start, card.availability.remainingToday],
-    ['11:20', '12:00', 26],
+    ['11:10', '12:00', 26],
   );
+  assert.equal(card.queueEstimate, null); // no coordinates and no profile location
   assert.equal(card.availability.nextSlots.length, 5);
   assert.deepEqual([card.isAvailable, card.availableNow, card.availableUntil], [true, true, iso('13:00')]);
 });
 
 test('slotStart must be a free slot of the day', async () => {
-  let error = fails(await book(users[2], { slotStart: '10:30' }), 409, 'SLOT_TAKEN');
-  assert.equal(error.details.availability.next[0].start, '11:20');
+  let error = fails(await bookAt(users[2], '10:30'), 409, 'SLOT_TAKEN');
+  assert.equal(error.details.availability.next[0].start, '11:10');
   assert.equal(error.details.availability.sessions[0].slots.length, 18);
-  error = fails(await book(users[2], { slotStart: '11:35' }), 409, 'SLOT_UNAVAILABLE'); // off the grid
+  error = fails(await bookAt(users[2], '11:35'), 409, 'SLOT_UNAVAILABLE'); // off the grid
   assert.ok(error.details.availability.next.length);
-  fails(await book(users[2], { slotStart: '14:00' }), 409, 'SLOT_UNAVAILABLE'); // between sessions
-  fails(await walkIn({ slotStart: '11:10' }), 409, 'SLOT_TAKEN');
-  assert.equal(ok(await book(users[2], { slotStart: '2026-10-05T05:50:00Z' }), 201).slot, '11:20'); // ISO form
+  fails(await bookAt(users[2], '14:00'), 409, 'SLOT_UNAVAILABLE'); // between sessions
+  fails(await walkIn({ slotStart: '11:20' }), 409, 'SLOT_TAKEN');
+  assert.equal(ok(await bookAt(users[2], '2026-10-05T05:40:00Z'), 201).slot, '11:10'); // ISO form
   // The evening session's slots can be taken too.
-  assert.equal(ok(await book(users[3], { slotStart: '17:00' }), 201).slot, '17:00');
+  const evening = ok(await bookAt(users[3], '17:00'), 201);
+  assert.equal(evening.slot, '17:00');
+  ok(await post(`/tokens/${evening._id}/confirm`, owner));
   assert.deepEqual(starts((await slots()).sessions[1].next), ['17:10', '17:20', '17:30', '17:40', '17:50']);
 });
 
 test('racing bookings never share a slot', async () => {
-  const same = await Promise.all([4, 5].map((i) => book(users[i], { slotStart: '11:40' })));
+  const same = await Promise.all([4, 5].map((i) => bookAt(users[i], '11:40')));
   assert.deepEqual(same.map((r) => r.status).sort(), [201, 409]);
   assert.equal(same.find((r) => r.status === 409).body.error.code, 'SLOT_TAKEN');
   const loser = same.find((r) => r.status === 409) === same[0] ? users[4] : users[5];
+  // Racing queue joins are each placed after the first free slot (11:30, 90 min away) + 2 min, one after another.
   const racing = await Promise.all([loser, users[6], users[7], users[8]].map((user) => book(user)));
-  assert.deepEqual(racing.map((r) => ok(r, 201).slot).sort(), ['11:30', '12:10', '12:20', '12:30']);
+  assert.deepEqual(racing.map((r) => ok(r, 201).slot).sort(), ['12:10', '12:20', '12:30', '12:40']);
   const held = await ctx.models.Token.find({ business: business._id, active: true }).lean();
   assert.equal(new Set(held.map((t) => t.slotStart.toISOString())).size, held.length);
   assert.equal(new Set(held.map((t) => t.tokenCode)).size, held.length);
@@ -288,32 +297,31 @@ test('the line, people ahead and the wait follow slot times', async () => {
   const mine = ok(await get('/tokens/mine', users[1])).active[0];
   assert.equal(mine.slot, '11:50');
   let live = ok(await get(`/tokens/${mine._id}`, users[1])).live;
-  // Ahead at 11:50: the seven walk-ins (10:00–11:00), 11:10, 11:20, 11:30 and 11:40.
-  assert.deepEqual(
-    [live.peopleAhead, live.estimatedWaitMinutes, live.slotStart],
-    [11, 110, '2026-10-05T06:20:00.000Z'],
-  );
+  // Ahead at 11:50 (a confirmed appointment): the seven walk-ins (10:00–11:00) and the queue token at 11:20. Pending
+  // appointments (11:10, 11:40) are not in the line.
+  assert.deepEqual([live.peopleAhead, live.estimatedWaitMinutes, live.slotStart], [8, 110, '2026-10-05T06:20:00.000Z']);
   const evening = ok(await get('/tokens/mine', users[3])).active[0];
   const eveningLive = ok(await get(`/tokens/${evening._id}`, users[3])).live;
-  assert.deepEqual([eveningLive.peopleAhead, eveningLive.estimatedWaitMinutes], [16, 420]);
+  // Ahead at 17:00: the seven walk-ins, 11:20, 11:50, 12:00 and the four racers (12:10–12:40).
+  assert.deepEqual([eveningLive.peopleAhead, eveningLive.estimatedWaitMinutes], [14, 420]);
   const stats = ok(await get(`/businesses/${business._id}/queue`, users[0]));
   assert.deepEqual(
     [stats.nextSlot.start, stats.estimatedWaitMinutes, stats.lastBooked.start, stats.availableNow],
-    ['12:40', 160, '12:30', true],
+    ['11:30', 90, '12:40', true],
   );
   const next = ok(await post(`/businesses/${business._id}/queue/next`, owner));
   assert.equal(next.called.slot, '10:00');
   assert.equal(next.queue.nowServing.slotStart, '2026-10-05T04:30:00.000Z');
   assert.match(next.queue.nowServing.tokenCode, /^TKN\d{3}MT$/);
   live = ok(await get(`/tokens/${mine._id}`, users[1])).live;
-  assert.equal(live.peopleAhead, 11); // ten in the line before it, plus the one being served
+  assert.equal(live.peopleAhead, 8); // seven in the line before it, plus the one being served
 });
 
 test('a cancelled slot becomes a free gap that anyone can book', async () => {
   const mine = ok(await get('/tokens/mine', users[1])).active[0];
   ok(await post(`/tokens/${mine._id}/cancel`, users[1]));
   assert.equal(statusOf(await slots(), '11:50'), 'free');
-  assert.equal(ok(await book(users[9], { slotStart: '11:50' }), 201).slot, '11:50');
+  assert.equal(ok(await bookAt(users[9], '11:50'), 201).slot, '11:50');
   assert.equal(statusOf(await slots(), '11:50'), 'taken');
 });
 
@@ -329,7 +337,7 @@ test('past slots are listed as past and cannot be booked', async () => {
   view = await slots();
   assert.equal(view.next[0].start, '17:10');
   assert.equal(view.remainingToday, 17);
-  fails(await book(users[10], { slotStart: '12:50' }), 409, 'SLOT_UNAVAILABLE');
+  fails(await bookAt(users[10], '12:50'), 409, 'SLOT_UNAVAILABLE');
 });
 
 test('availability switch: off blocks online booking for today only; staff keep working; on again', async () => {
@@ -358,7 +366,8 @@ test('availability switch: off blocks online booking for today only; staff keep 
   assert.deepEqual([between.availableNow, between.nextAvailableAt, between.canBook], [false, iso('17:00'), false]);
   fails(await book(users[11]), 409, 'NOT_AVAILABLE');
   await pinClock(iso('17:05'));
-  assert.equal(ok(await book(users[11]), 201).slot, '17:20');
+  // 17:00 has started and 17:10 is the walk-in's: the first free slot is 17:20 (15 min) + 2 min → 17:30.
+  assert.equal(ok(await book(users[11]), 201).slot, '17:30');
 });
 
 test('closed days, days outside the window and an ended day', async () => {

@@ -1,8 +1,8 @@
 // What the queue endpoints return: the live queue numbers of a business (queueStats) and token records (views).
-import { Provider, Token, User } from '../../models/index.js';
+import { Provider, Token, TurnOffer, User } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { ensure } from '../../common/errors.js';
-import { localNow } from '../../common/time.js';
+import { localNow, now as clockNow } from '../../common/time.js';
 import { findPublicProviders } from '../providers/providers.service.js';
 import { availabilityNow, openNow } from '../businesses/hours.js';
 import { availabilityFor } from '../businesses/slots.js';
@@ -10,6 +10,7 @@ import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
   currentTokenOf,
+  lateRefusal,
   leaveByOf,
   minutesUntil,
   newJoinerWait,
@@ -69,10 +70,59 @@ export async function liveQueue(businessId) {
 
 const viewFields = ({ idempotencyKey, active, __v, ...token }) => token;
 /**
+ * The turn offers the tokens take part in: `late` = the latest offer of each late token (by token id), `incoming` =
+ * open, unexpired offers made to the tokens (by candidate token id) and `names` = the candidates' names of open offers
+ * of late tokens (business views).
+ */
+async function offersFor(tokens, { forBusiness, session }) {
+  const late = new Map(),
+    incoming = new Map(),
+    names = new Map();
+  const lateIds = tokens.filter((t) => t.lateAt).map((t) => t._id);
+  if (lateIds.length)
+    for (const offer of await TurnOffer.find({ lateToken: { $in: lateIds } })
+      .sort({ createdAt: -1, _id: -1 })
+      .session(session || null)
+      .lean())
+      if (!late.has(String(offer.lateToken))) late.set(String(offer.lateToken), offer);
+  if (!forBusiness)
+    for (const offer of await TurnOffer.find({
+      offeredTo: { $in: tokens.map((t) => t._id) },
+      status: 'open',
+      expiresAt: { $gt: clockNow() },
+    })
+      .sort({ offeredAt: -1 })
+      .session(session || null)
+      .lean())
+      incoming.set(String(offer.offeredTo), offer); // the oldest one wins, as in acceptOffer
+  const candidates = [...late.values()].filter((o) => o.status === 'open').map((o) => o.offeredTo);
+  if (forBusiness && candidates.length)
+    for (const t of await Token.find({ _id: { $in: candidates } })
+      .select('customerName')
+      .session(session || null)
+      .lean())
+      names.set(String(t._id), t.customerName ?? null);
+  return { late, incoming, names };
+}
+/** A late token's latest offer as the customer sees it; a late token without an offer had nobody to offer it to. */
+const lateOfferView = (token, offer) =>
+  offer
+    ? {
+        status: offer.status,
+        ...(offer.status === 'open' ? { expiresAt: offer.expiresAt } : { endedReason: offer.endedReason }),
+      }
+    : token.lateAt
+      ? { status: 'ended', endedReason: 'nobody' }
+      : null;
+/**
  * Token records as the API returns them: tokenCode ("TKN910MT", null on older tokens), tokenLabel ("A12"), isExpired
- * (still active but its day has passed), the travel fields (null when unknown), leaveBy, recommendation,
- * businessDetails (public business card) and, for today's tokens in the line, `live` (position and wait).
- * `forBusiness` adds the customer's name, mobile and My Turn ID.
+ * (still active but its day has passed), the travel fields (null when unknown), leaveBy, queueEstimate (queue tokens:
+ * the placement at join), recommendation, businessDetails (public business card), lateAt / lateMoves ("Running late")
+ * and, for today's tokens in the line, `live` (position and wait).
+ * Customer views add canMoveLate (POST /tokens/:id/late is allowed now), lateOffer (on a late token: its latest turn
+ * offer `{status, expiresAt? | endedReason?}`) and offer (on the person currently offered a turn:
+ * `{expiresAt, turnAt, businessName}`). `forBusiness` adds the customer's name, mobile and My Turn ID, and `offer` on a
+ * late token with an open offer: `{offeredToName, expiresAt}`.
  */
 export async function views(tokens, { forBusiness = false, session } = {}) {
   if (!tokens.length) return [];
@@ -96,11 +146,14 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
         ).map((u) => [String(u._id), u]),
       )
     : null;
+  const offers = await offersFor(tokens, { forBusiness, session });
   return tokens.map((token) => {
     const business = businesses.get(String(token.business)) ?? null;
     const today = business ? todayOf(business) : localNow().day;
     const order = orders.get(String(token.business));
     const position = order && token.serviceDay === today ? positionOf(token, order, business) : null;
+    const lateOffer = offers.late.get(String(token._id));
+    const incoming = offers.incoming.get(String(token._id));
     return {
       ...viewFields(token),
       tokenCode: token.tokenCode ?? null,
@@ -111,7 +164,10 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
       travelSource: token.travelSource ?? null,
       travelComputedAt: token.travelComputedAt ?? null,
       leaveBy: leaveByOf(token),
+      queueEstimate: token.queueEstimate ?? null,
       recommendation: token.recommendation ?? null,
+      lateAt: token.lateAt ?? null,
+      lateMoves: token.lateMoves ?? 0,
       businessDetails: business,
       live: position && {
         currentToken: business.currentToken,
@@ -121,7 +177,28 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
         ...position,
         isAlmostYourTurn: position.peopleAhead <= env.TURN_ALERT_AHEAD,
       },
-      ...(forBusiness ? { customer: token.user ? (customers.get(String(token.user)) ?? null) : null } : {}),
+      ...(forBusiness
+        ? {
+            customer: token.user ? (customers.get(String(token.user)) ?? null) : null,
+            offer:
+              lateOffer?.status === 'open'
+                ? {
+                    offeredToName: offers.names.get(String(lateOffer.offeredTo)) ?? null,
+                    expiresAt: lateOffer.expiresAt,
+                  }
+                : null,
+          }
+        : {
+            canMoveLate: !lateRefusal(token, order, today),
+            lateOffer: lateOfferView(token, lateOffer),
+            offer: incoming
+              ? {
+                  expiresAt: incoming.expiresAt,
+                  turnAt: incoming.slotStart ?? null,
+                  businessName: business?.name ?? null,
+                }
+              : null,
+          }),
     };
   });
 }

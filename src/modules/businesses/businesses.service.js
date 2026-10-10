@@ -10,6 +10,7 @@ import { queueStats } from '../queue/queue.service.js';
 import { availabilityNow, bookableDays, isOpenDayFor } from './hours.js';
 import { availabilityFor, offeredSlots } from './slots.js';
 import { todayOf } from '../queue/queue.logic.js';
+import { originOf } from '../queue/queue.shared.js';
 import { now as clockNow } from '../../common/time.js';
 import {
   EDITABLE_STATUSES,
@@ -175,7 +176,11 @@ export async function update(user, businessId, input) {
   }
   return ownerView(updated);
 }
-export async function search({ type, q, longitude, latitude, radiusKm, openNow, page, limit }) {
+/**
+ * GET /businesses: discovery. Each item's `queueEstimate` (the Join Queue wait with straight-line travel) is from the
+ * sent coordinates, else the caller's profile location (queue.shared.originOf).
+ */
+export async function search({ type, q, longitude, latitude, radiusKm, openNow, page, limit }, user) {
   const types = await ProviderType.find({ active: true }).select('key label').lean();
   const activeKeys = types.map((t) => t.key);
   const filter = {
@@ -197,7 +202,8 @@ export async function search({ type, q, longitude, latitude, radiusKm, openNow, 
       ...(labelled.length ? [{ type: { $in: labelled } }] : []),
     ];
   }
-  return searchPublic({ filter, near: { longitude, latitude }, radiusKm, page, limit, openNow });
+  const near = { longitude, latitude };
+  return searchPublic({ filter, near, origin: originOf(user, near), radiusKm, page, limit, openNow });
 }
 export async function detail(businessId, near) {
   const business = await publicDetail(businessId, near);

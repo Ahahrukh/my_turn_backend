@@ -1,5 +1,7 @@
-// Issuing tokens: a customer's Join Queue / Book Appointment (book) and a walk-in added by the business (walkIn).
-// Each token takes a 10-minute time slot of the day (businesses/slots.js), a per-day number and a random token code.
+// Issuing tokens: a customer's Join Queue / Book Appointment (book), a walk-in added by the business (walkIn) and the
+// Join Queue estimate (queueEstimate). Each token takes a 10-minute time slot of the day (businesses/slots.js), a per-day
+// number and a random token code. A queue token's slot is chosen by the server (queue.logic.queuePlacement: the queue
+// wait + travel + a 2-minute buffer); appointments and walk-ins take the requested free slot or the earliest one.
 import { ProviderType, Token } from '../../models/index.js';
 import { transaction } from '../../config/database.js';
 import { ensure } from '../../common/errors.js';
@@ -10,7 +12,7 @@ import { requireMembership } from '../billing/billing.service.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
 import { availabilityFor } from '../businesses/slots.js';
-import { ACTIVE_STATUSES, displayCode, todayOf } from './queue.logic.js';
+import { ACTIVE_STATUSES, QUEUE_BUFFER_MINUTES, displayCode, estimateOf, queueOrder, todayOf } from './queue.logic.js';
 import {
   MANAGE,
   alreadyActive,
@@ -20,8 +22,11 @@ import {
   freeTokenCode,
   hasActiveToken,
   isSlotClash,
+  liveTokens,
   notify,
+  originOf,
   pickSlot,
+  placeInQueue,
   requestedStart,
   slotError,
 } from './queue.shared.js';
@@ -55,21 +60,30 @@ const isCodeClash = (error) =>
   error?.code === 11000 && (error.keyPattern?.tokenCode || /tokenCode/.test(error.message ?? ''));
 const SLOT_RETRIES = 5;
 /**
- * Issues a token in the day's earliest free slot (or the requested one) inside a transaction. Two bookings can never
- * hold the same slot: the per-day counter increment makes concurrent bookings of a business-day conflict (the
- * transaction is retried with fresh availability), and the unique {business, slotStart} index on active tokens is the
- * final guard. On a clash a "take the next slot" booking retries; a booking for a specific slot gets SLOT_TAKEN. A token
- * code clash (unique {business, serviceDay, tokenCode}) retries with a new code.
+ * Issues a token in the slot `choose(availability)` returns (`{ slot, fields? }`; `fields` are added to the token)
+ * inside a transaction. Two bookings can never hold the same slot: the per-day counter increment makes concurrent
+ * bookings of a business-day conflict (the transaction is retried with fresh availability), and the unique
+ * {business, slotStart} index on active tokens is the final guard. On a clash a booking that lets the server choose
+ * (`specific` false: "take the next slot", or a queue placement) retries; a booking for a specific slot gets
+ * SLOT_TAKEN. A token code clash (unique {business, serviceDay, tokenCode}) retries with a new code.
  */
-async function bookSlot(business, day, requested, counterKey, fields, after) {
+async function bookSlot(business, day, { choose, specific }, counterKey, fields, after) {
   for (let attempt = 1; ; attempt++) {
     try {
       return await transaction(async (session) => {
-        const slot = pickSlot(await availabilityFor(business, day, { session }), requested);
+        const chosen = choose(await availabilityFor(business, day, { session }));
+        const { slot } = chosen;
         const token = await issueToken(
           business,
           counterKey,
-          { ...fields, serviceDay: day, slot: slot.start, slotStart: slot.startAt, slotEnd: slot.endAt },
+          {
+            ...fields,
+            ...chosen.fields,
+            serviceDay: day,
+            slot: slot.start,
+            slotStart: slot.startAt,
+            slotEnd: slot.endAt,
+          },
           session,
         );
         if (after) await after(token, session);
@@ -78,7 +92,7 @@ async function bookSlot(business, day, requested, counterKey, fields, after) {
     } catch (error) {
       if (isCodeClash(error) && attempt < SLOT_RETRIES) continue;
       if (!isSlotClash(error)) throw error;
-      if (requested != null || attempt >= SLOT_RETRIES)
+      if (specific || attempt >= SLOT_RETRIES)
         throw slotError(
           'SLOT_TAKEN',
           'That time slot has just been booked. Please pick another free slot.',
@@ -87,6 +101,19 @@ async function bookSlot(business, day, requested, counterKey, fields, after) {
     }
   }
 }
+/** The requested free slot (`requested` in epoch ms), or the earliest free one when `requested` is null. */
+const requestedSlot = (requested) => ({
+  choose: (availability) => ({ slot: pickSlot(availability, requested) }),
+  specific: requested != null,
+});
+/** A queue joiner's slot from the current availability and their travel time; the token keeps `queueEstimate`. */
+const queueSlot = (travelMinutes) => ({
+  choose: (availability) => {
+    const placement = placeInQueue(availability, travelMinutes);
+    return { slot: placement.slot, fields: { queueEstimate: estimateOf(placement) } };
+  },
+  specific: false,
+});
 /**
  * Chooses the service day and checks the business rules for a customer booking (queue.shared.checkBookingDay, also
  * used by the customer's slot change). Booking for today needs the business to be available now (switched on, inside
@@ -104,21 +131,18 @@ function bookingDay(business, input) {
   checkBookingDay(business, 'appointment', day);
   return { serviceDay: day, status: 'pending' };
 }
-/** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
-const originOf = (user, near) =>
-  near?.latitude !== undefined && near?.longitude !== undefined
-    ? { latitude: near.latitude, longitude: near.longitude }
-    : user.location?.coordinates?.length === 2
-      ? { longitude: user.location.coordinates[0], latitude: user.location.coordinates[1] }
-      : null;
 /** Whether a stored token answers the same booking request (for idempotent retries). */
 const sameSlot = (token, value) =>
   value == null ||
   (typeof value === 'string' ? token.slot === value : new Date(token.slotStart).getTime() === value.getTime());
 
-/** POST /businesses/:id/tokens: Join Queue (`type: 'queue'`, today) or Book Appointment (`type: 'appointment'`). */
+/**
+ * POST /businesses/:id/tokens: Join Queue (`type: 'queue'`, today) or Book Appointment (`type: 'appointment'`). A queue
+ * token is placed by the server (queueSlot); `slotStart` / `slot` sent by older app versions are accepted and ignored.
+ */
 export async function book(user, businessId, { latitude, longitude, ...input }, travel) {
-  input = { ...input, slotStart: input.slotStart ?? input.slot };
+  const isQueue = input.type === 'queue';
+  input = { ...input, slotStart: isQueue ? undefined : (input.slotStart ?? input.slot) };
   const sameRequest = (t) =>
     sameId(t.business, businessId) &&
     t.type === input.type &&
@@ -141,7 +165,7 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
     const token = await bookSlot(
       business,
       placement.serviceDay,
-      requested,
+      isQueue ? queueSlot(trip?.travelMinutes) : requestedSlot(requested),
       counterKey,
       {
         status: placement.status,
@@ -227,17 +251,58 @@ export async function walkIn(actor, businessId, input) {
   const counterKey = await prepareTokenCounter(business._id, day);
   const isToday = day === today;
   const recommendation = await recommendationFor(business);
-  const token = await bookSlot(business, day, requestedStart(business, day, input.slotStart), counterKey, {
-    status: isToday ? 'waiting' : 'confirmed',
-    ...(isToday ? {} : { confirmedAt: new Date() }),
-    isWalkIn: true,
-    createdBy: actor._id,
-    customerName: input.customerName,
-    customerPhone,
-    type: isToday ? 'queue' : 'appointment',
-    note: input.note,
-    idempotencyKey: input.idempotencyKey,
-    recommendation,
-  });
+  const token = await bookSlot(
+    business,
+    day,
+    requestedSlot(requestedStart(business, day, input.slotStart)),
+    counterKey,
+    {
+      status: isToday ? 'waiting' : 'confirmed',
+      ...(isToday ? {} : { confirmedAt: new Date() }),
+      isWalkIn: true,
+      createdBy: actor._id,
+      customerName: input.customerName,
+      customerPhone,
+      type: isToday ? 'queue' : 'appointment',
+      note: input.note,
+      idempotencyKey: input.idempotencyKey,
+      recommendation,
+    },
+  );
   return view(token, { forBusiness: true });
+}
+
+/**
+ * GET /businesses/:id/queue/estimate: what Join Queue would give the caller now, with the same business checks as joining
+ * (NOT_ACCEPTING_TOKENS, QUEUE_PAUSED, BUSINESS_CLOSED, NOT_AVAILABLE, NO_SLOTS_LEFT). Travel is from the sent
+ * coordinates (`locationUsed: 'device'`), else the profile location (`'profile'`), through travel.travelFor (Google with
+ * the straight-line fallback); without either (or when the business has no location) travel counts as 0 and
+ * `locationUsed` is `'none'`, with the travel fields null.
+ */
+export async function queueEstimate(user, businessId, near, travel) {
+  const business = await approvedBusiness(businessId);
+  ensureAcceptingTokens(business);
+  const today = todayOf(business);
+  checkBookingDay(business, 'queue', today);
+  const origin = originOf(user, near);
+  const trip = origin && travel ? await travel.travelFor(origin, business) : null;
+  const locationUsed = !trip ? 'none' : near?.latitude !== undefined ? 'device' : 'profile';
+  const [availability, tokens] = await Promise.all([availabilityFor(business, today), liveTokens(business._id, today)]);
+  const placement = placeInQueue(availability, trip?.travelMinutes);
+  const order = queueOrder(tokens);
+  const turnAt = placement.slot.startAt;
+  return {
+    queueWaitMinutes: placement.queueWaitMinutes,
+    travelMinutes: trip?.travelMinutes ?? null,
+    distanceMeters: trip?.distanceMeters ?? null,
+    travelSource: trip?.travelSource ?? null,
+    bufferMinutes: placement.bufferMinutes,
+    waitMinutes: placement.waitMinutes,
+    turnAt,
+    slot: placement.slot.start,
+    leaveBy: new Date(turnAt.getTime() - (placement.travelMinutes + QUEUE_BUFFER_MINUTES) * 60000),
+    peopleAhead:
+      order.line.filter((t) => t.slotStart && new Date(t.slotStart) < turnAt).length + (order.serving ? 1 : 0),
+    locationUsed,
+  };
 }

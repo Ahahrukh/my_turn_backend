@@ -543,7 +543,7 @@ test('admin offers validate recipients and create private notifications', async 
   const notification = await models.Notification.findOne({
     user: bob.user._id,
     resourceId: res.body.data._id,
-    type: 'offer',
+    type: 'coupon',
   });
   assert.ok(notification);
   assert.equal(
