@@ -128,10 +128,9 @@ test('booking stores the token code, travel from the sent location, leave-by and
     [token.distanceMeters, token.travelMinutes, token.travelSource, token.travelComputedAt],
     [2400, 12, 'google', NOON],
   );
-  // Placed by the server: no wait for the queue (12:00 is free now) + 12 min travel + 2 min buffer → the first free
-  // slot at or after 12:14 is 12:20.
-  assert.equal(token.slot, '12:20');
-  assert.deepEqual(token.queueEstimate, { queueWaitMinutes: 0, travelMinutes: 12, bufferMinutes: 2, waitMinutes: 20 });
+  // An exact turn from the server: the doctor is free now (0) + 12 min travel + 2 min buffer → 12:14.
+  assert.equal(token.slot, '12:14');
+  assert.deepEqual(token.queueEstimate, { queueWaitMinutes: 0, travelMinutes: 12, bufferMinutes: 2, waitMinutes: 14 });
   assert.equal(token.leaveBy, new Date(Date.parse(token.slotStart) - 14 * 60000).toISOString()); // 12 min travel + 2 min buffer
   assert.equal(token.recommendation, "Please reach 10 minutes before your slot so you don't lose your turn.");
   assert.equal(google.calls.length, 1);

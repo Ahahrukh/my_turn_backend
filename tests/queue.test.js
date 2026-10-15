@@ -11,8 +11,8 @@ let ctx,
   business,
   tokens = {};
 // Open around the clock every day, and the API clock is pinned to Monday 2026-10-05 09:00 IST, so the suite does not
-// depend on when it runs. Slots are 10 minutes. Queue tokens are placed by the server: without a location the first
-// free slot at or after now + queue wait + 2 min, so the first joiners get 09:10, 09:20, 09:30… and 09:00 stays a gap.
+// depend on when it runs. Slots are 10 minutes. Queue tokens get exact turns from the server: without a location the
+// doctor's first free 10 minutes + 2 min, so the first joiners get 09:02, 09:14, 09:26… (2-minute gaps between turns).
 const allDay = [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, isClosed: false, open: '00:00', close: '23:59' }));
 const businessBody = {
   type: 'doctor',
@@ -137,8 +137,9 @@ test('parallel bookings get unique sequential token numbers', async () => {
   const results = await Promise.all(customers.slice(0, 5).map((user) => book(user)));
   const numbers = results.map((res) => ok(res, 201).tokenNumber).sort((a, b) => a - b);
   assert.deepEqual(numbers, [1, 2, 3, 4, 5]);
-  // Each was placed in booking order: number n holds 09:00 + 10 × n (09:00 is free, but the 2-minute buffer passes it).
-  for (const res of results) assert.equal(res.body.data.slot, `09:${res.body.data.tokenNumber * 10}`);
+  // Each was placed in booking order: number n holds 09:02 + 12 × (n − 1), each turn 10 minutes + the 2-minute buffer.
+  for (const res of results)
+    assert.equal(res.body.data.slot, `09:${String(res.body.data.tokenNumber * 12 - 10).padStart(2, '0')}`);
   assert.equal(results[0].body.data.queueEstimate.bufferMinutes, 2);
   for (const [i, res] of results.entries()) tokens[i] = res.body.data;
   assert.equal(tokens[0].tokenLabel, `A${tokens[0].tokenNumber}`);
@@ -183,14 +184,16 @@ test('people ahead and the wait estimate follow the queue', async () => {
   const live = ok(await get(`/tokens/${tokens[3].token._id}`, tokens[3].user)).live;
   assert.deepEqual(
     { ahead: live.peopleAhead, wait: live.estimatedWaitMinutes, leave: live.leaveInMinutes },
-    { ahead: 2, wait: 30, leave: 28 }, // 09:30; no travel known, so leave 2 minutes (the queue buffer) before
+    { ahead: 2, wait: 26, leave: 24 }, // 09:26; no travel known, so leave 2 minutes (the queue buffer) before
   );
   assert.equal(live.isAlmostYourTurn, true);
   fails(await get(`/tokens/${tokens[3].token._id}`, stranger), 403, 'FORBIDDEN');
   const stats = ok(await get(`/businesses/${business._id}/queue`, stranger));
   assert.equal(stats.waitingCount, 6);
-  assert.equal(stats.nextSlot.start, '09:00'); // the gap the placement buffer left
-  assert.equal(stats.estimatedWaitMinutes, 0);
+  // Six turns (09:02 … 09:50 and 10:02) overlap every grid slot up to 10:10, so appointments start at 10:20; the doctor's
+  // first free 10 minutes are at 10:12 (the 2-minute gaps between turns are too short).
+  assert.equal(stats.nextSlot.start, '10:20');
+  assert.equal(stats.estimatedWaitMinutes, 72);
   assert.equal(stats.currentToken, null);
 });
 test('only the owner or permitted staff run the queue; Call Next completes the current customer and alerts those close', async () => {
@@ -228,7 +231,7 @@ test('the line follows time slots; arrived customers can be called out of turn; 
   const arrived = ok(await post(`/tokens/${tokens[5].token._id}/arrive`, tokens[5].user));
   assert.equal(arrived.status, 'arrived');
   assert.ok(await notified(owner, 'Customer has arrived'));
-  // Arriving early does not jump the line: token 3 (09:30) is still next after the one being served.
+  // Arriving early does not jump the line: token 3 (09:26) is still next after the one being served.
   assert.equal(ok(await get(`/tokens/${tokens[3].token._id}`, tokens[3].user)).live.peopleAhead, 1);
   const next = ok(await post(`/tokens/${tokens[5].token._id}/call`, staff));
   assert.equal(next.status, 'called');
@@ -254,8 +257,8 @@ test('customers cancel their own tokens until they are called', async () => {
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(cancelled.live, null);
   assert.ok(await notified(owner, 'Token cancelled'));
-  // Cancelling frees the day: the customer may book again (a new number). Token 6 held 10:00 and token 5 (09:50) is a
-  // no-show, so both are free again; 09:00 is still free but within the 2-minute buffer, so the placement is 09:50.
+  // Cancelling frees the day: the customer may book again (a new number). Token 6 held 10:02 and token 5 (09:50) is a
+  // no-show, so both are free again: the doctor is first free for 10 minutes at 09:48, + 2 min → 09:50.
   const again = ok(await book(tokens[6].user, { slotStart: '11:00' }), 201); // an older app's slotStart is ignored
   assert.equal(again.tokenNumber, 7);
   assert.equal(again.slot, '09:50');
@@ -273,7 +276,8 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
     201,
   );
   assert.equal(walkIn.tokenNumber, 8);
-  assert.equal(walkIn.slot, '09:00'); // walk-ins still take the earliest free slot, here the gap at 09:00
+  // Walk-ins still take the earliest free grid slot that overlaps no queue turn: 10:00 (token 6's, freed).
+  assert.equal(walkIn.slot, '10:00');
   assert.equal(walkIn.isWalkIn, true);
   assert.equal(walkIn.user, undefined);
   assert.equal(walkIn.customer, null);
@@ -298,7 +302,7 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
   fails(await post(`/businesses/${business._id}/broadcast`, owner, { message: 'hi' }), 422, 'VALIDATION_ERROR');
   ok(await post(`/businesses/${business._id}/queue/pause`, owner, { paused: false }));
   const next = ok(await post(`/businesses/${business._id}/queue/next`, owner));
-  assert.equal(next.called.tokenNumber, 8); // the walk-in's 09:00 is first in the line
+  assert.equal(next.called.tokenNumber, 7); // call order follows the exact times: token 7 (09:50) before 10:00
 });
 test('closed days block Join Queue; appointments are requested, confirmed and rescheduled', async () => {
   const today = ok(await get(`/businesses/${business._id}/queue`, owner)).day;

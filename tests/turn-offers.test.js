@@ -1,7 +1,8 @@
 // Running late and turn offers: "Running late" (POST /tokens/:id/late) offers the turn to the next people in the line
 // one at a time; they take it (swap) or keep their time; the sweeper moves an unanswered offer on after 3 minutes; the
 // business can give a turn to anyone in the line, and Call Next skips a late customer with an open offer.
-// Clock pinned: Monday 2026-10-05 IST; nobody sends a location, so joiners at 12:00 get 12:10, 12:20, 12:30…
+// Clock pinned: Monday 2026-10-05 IST; nobody sends a location, so joiners at 12:00 get exact turns 12:02, 12:14,
+// 12:26… (10 minutes each plus the 2-minute buffer); swaps exchange those 10-minute turns.
 import { before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -71,10 +72,10 @@ after(async () => {
   await stop(ctx?.repl);
 });
 
-test('the line is placed 12:10 … 12:50 and only the first in line (or the one called) may run late', async () => {
+test('the line is placed 12:02 … 12:50 and only the first in line (or the one called) may run late', async () => {
   assert.deepEqual(
     [...'ABCDE'].map((l) => t[l].slot),
-    ['12:10', '12:20', '12:30', '12:40', '12:50'],
+    ['12:02', '12:14', '12:26', '12:38', '12:50'],
   );
   assert.equal((await mine(people.A, t.A)).canMoveLate, true);
   assert.equal((await mine(people.B, t.B)).canMoveLate, false);
@@ -102,13 +103,13 @@ test('running late offers the turn to the next person for 3 minutes and tells ev
   const view = ok(await late(people.A, t.A));
   assert.deepEqual(
     [view.status, view.slot, view.lateMoves, view.lateAt, view.canMoveLate],
-    ['waiting', '12:10', 1, iso('12:00'), false],
+    ['waiting', '12:02', 1, iso('12:00'), false],
   );
   assert.deepEqual(view.lateOffer, { status: 'open', expiresAt: iso('12:03') });
   const offer = await offerOf(t.A);
   assert.deepEqual(
     [offer.status, String(offer.offeredTo), offer.slotStart.toISOString(), offer.expiresAt.toISOString()],
-    ['open', t.B._id, iso('12:10'), iso('12:03')],
+    ['open', t.B._id, iso('12:02'), iso('12:03')],
   );
   const toB = await lastNotice(people.B, 'A turn is free now');
   assert.deepEqual(
@@ -127,7 +128,7 @@ test('running late offers the turn to the next person for 3 minutes and tells ev
   // B sees the offer; C does not.
   assert.deepEqual((await mine(people.B, t.B)).offer, {
     expiresAt: iso('12:03'),
-    turnAt: iso('12:10'),
+    turnAt: iso('12:02'),
     businessName: 'Offer Clinic',
   });
   assert.equal((await mine(people.C, t.C)).offer, null);
@@ -142,7 +143,7 @@ test('running late offers the turn to the next person for 3 minutes and tells ev
 
 test('declining keeps the time and moves the offer down the line; a second answer is OFFER_GONE', async () => {
   const kept = ok(await decline(people.B, t.B));
-  assert.deepEqual([kept.slot, kept.offer], ['12:20', null]);
+  assert.deepEqual([kept.slot, kept.offer], ['12:14', null]);
   const offer = await offerOf(t.A);
   assert.deepEqual([offer.status, String(offer.offeredTo), offer.declined.map(String)], ['open', t.C._id, [t.B._id]]);
   assert.ok(await lastNotice(people.C, 'A turn is free now'));
@@ -178,12 +179,12 @@ test('accepting swaps the two times; the late customer gets the taker’s time',
   const taken = ok(await accept(people.D, t.D));
   assert.deepEqual(
     [taken.slot, taken.slotStart, taken.tokenNumber, taken.tokenCode, taken.offer],
-    ['12:10', iso('12:10'), t.D.tokenNumber, t.D.tokenCode, null],
+    ['12:02', iso('12:02'), t.D.tokenNumber, t.D.tokenCode, null],
   );
   const lateView = await mine(people.A, t.A);
   assert.deepEqual(
     [lateView.slot, lateView.slotEnd, lateView.tokenNumber, lateView.tokenCode],
-    ['12:40', iso('12:50'), t.A.tokenNumber, t.A.tokenCode],
+    ['12:38', iso('12:48'), t.A.tokenNumber, t.A.tokenCode],
   );
   assert.ok(lateView.rescheduledAt);
   assert.deepEqual(lateView.lateOffer, { status: 'taken', endedReason: 'taken' });
@@ -193,14 +194,15 @@ test('accepting swaps the two times; the late customer gets the taker’s time',
   assert.deepEqual([offer.status, String(offer.takenBy), offer.endedReason], ['taken', t.D._id, 'taken']);
   assert.equal(
     (await lastNotice(people.A, 'Your new time')).message,
-    `Patient D took your turn. Your new time is 12:40 PM. Token ${t.A.tokenCode}.`,
+    `Patient D took your turn. Your new time is 12:38 PM. Token ${t.A.tokenCode}.`,
   );
   const next = await lastNotice(people.D, "You're next");
   assert.deepEqual([next.type, next.message], ['turn', "You're next at Offer Clinic. Please head there now."]);
   assert.equal((await lastNotice(owner, 'Turn swapped')).message, "Patient D took Patient A's turn.");
-  // The line now runs D, B, C, A, E with no two tokens in one slot.
-  const held = await ctx.models.Token.find({ business: clinic._id, active: true }).lean();
+  // The line now runs D, B, C, A, E with no two tokens in one slot, and no two turns overlapping.
+  const held = await ctx.models.Token.find({ business: clinic._id, active: true }).sort({ slotStart: 1 }).lean();
   assert.equal(new Set(held.map((h) => h.slotStart.toISOString())).size, held.length);
+  for (let i = 1; i < held.length; i++) assert.ok(held[i - 1].slotEnd <= held[i].slotStart);
   fails(await accept(people.D, t.D), ...OFFER_GONE);
 });
 
@@ -210,12 +212,12 @@ test('two accepts racing: one wins, the other gets OFFER_GONE', async () => {
   const racing = await Promise.all([accept(people.B, t.B), accept(people.B, t.B)]);
   assert.deepEqual(racing.map((r) => r.status).sort(), [200, 409]);
   assert.equal(racing.find((r) => r.status === 409).body.error.code, 'OFFER_GONE');
-  assert.equal((await mine(people.B, t.B)).slot, '12:10');
-  assert.equal((await mine(people.D, t.D)).slot, '12:20');
+  assert.equal((await mine(people.B, t.B)).slot, '12:02');
+  assert.equal((await mine(people.D, t.D)).slot, '12:14');
 });
 
 test('declined all the way down (a candidate who cancels counts as declining): nobody, and the place is kept', async () => {
-  // Line: B 12:10, D 12:20, C 12:30, A 12:40, E 12:50. B runs late: D, C, A decline, E cancels.
+  // Line: B 12:02, D 12:14, C 12:26, A 12:38, E 12:50. B runs late: D, C, A decline, E cancels.
   ok(await late(people.B, t.B));
   for (const letter of 'DCA') {
     assert.equal(String((await offerOf(t.B)).offeredTo), t[letter]._id, letter);
@@ -233,7 +235,7 @@ test('declined all the way down (a candidate who cancels counts as declining): n
     'Nobody could take your turn. Please come as soon as you can.',
   );
   const b = await mine(people.B, t.B);
-  assert.deepEqual([b.slot, b.lateOffer], ['12:10', { status: 'ended', endedReason: 'nobody' }]);
+  assert.deepEqual([b.slot, b.lateOffer], ['12:02', { status: 'ended', endedReason: 'nobody' }]);
 });
 
 test('running late while called puts the token back in the line; Call Next then gives its turn to the next in line', async () => {
@@ -242,7 +244,7 @@ test('running late while called puts the token back in the line; Call Next then 
   assert.equal((await next()).called._id, t.D._id);
   assert.equal((await next()).called._id, t.C._id);
   const c = ok(await late(people.C, t.C));
-  assert.deepEqual([c.status, c.calledAt, c.slot], ['waiting', undefined, '12:30']);
+  assert.deepEqual([c.status, c.calledAt, c.slot], ['waiting', undefined, '12:26']);
   const stats = ok(await get(`/businesses/${clinic._id}/queue`, owner));
   assert.deepEqual([stats.currentToken, stats.nowServing], [null, null]);
   assert.equal(String((await offerOf(t.C)).offeredTo), t.A._id);
@@ -250,18 +252,18 @@ test('running late while called puts the token back in the line; Call Next then 
   const result = await next();
   assert.deepEqual(
     [result.called._id, result.called.slot, result.called.status, result.completed],
-    [t.A._id, '12:30', 'called', null],
+    [t.A._id, '12:26', 'called', null],
   );
   const offer = await offerOf(t.C);
   assert.deepEqual([offer.status, offer.endedReason], ['ended', 'given']);
   const lateView = await mine(people.C, t.C);
   assert.deepEqual(
     [lateView.slot, lateView.status, lateView.lateOffer],
-    ['12:40', 'waiting', { status: 'ended', endedReason: 'given' }],
+    ['12:38', 'waiting', { status: 'ended', endedReason: 'given' }],
   );
   assert.equal(
     (await lastNotice(people.C, 'Your new time')).message,
-    `Offer Clinic gave your turn to another customer. Your new time is 12:40 PM. Token ${t.C.tokenCode}.`,
+    `Offer Clinic gave your turn to another customer. Your new time is 12:38 PM. Token ${t.C.tokenCode}.`,
   );
   assert.equal(result.queue.currentToken, t.A.tokenNumber);
 });
@@ -269,7 +271,7 @@ test('running late while called puts the token back in the line; Call Next then 
 test('with nobody who can answer (walk-ins are skipped) the place is kept; the business can give the turn to a walk-in', async () => {
   await pinClock(iso('13:00'));
   t.X = ok(await join(people.X, second), 201);
-  assert.equal(t.X.slot, '13:10');
+  assert.equal(t.X.slot, '13:02');
   const walkIn = ok(
     await post(`/businesses/${second._id}/walk-ins`, owner2, { customerName: 'Walk-in W', slotStart: '13:20' }),
     201,
@@ -291,7 +293,7 @@ test('with nobody who can answer (walk-ins are skipped) the place is kept; the b
   const given = ok(await give(owner2, t.X, walkIn));
   assert.deepEqual(
     [given.given._id, given.given.slot, given.given.status, given.called._id, given.called.slot, given.called.status],
-    [t.X._id, '13:20', 'waiting', walkIn._id, '13:10', 'called'],
+    [t.X._id, '13:20', 'waiting', walkIn._id, '13:02', 'called'],
   );
   assert.equal(given.called.customer, null); // business views
   assert.equal(
@@ -300,19 +302,19 @@ test('with nobody who can answer (walk-ins are skipped) the place is kept; the b
   );
   // A called customer's turn can be given away too: back in the line with the other's time.
   t.Y = ok(await join(people.Y, second), 201);
-  assert.equal(t.Y.slot, '13:30');
+  assert.equal(t.Y.slot, '13:32'); // free at 13:30 (13:12–13:20 is too short) + 2
   const back = ok(await give(owner2, walkIn, t.X));
   assert.deepEqual(
     [back.given.status, back.given.slot, back.called._id, back.called.slot],
-    ['waiting', '13:20', t.X._id, '13:10'],
+    ['waiting', '13:20', t.X._id, '13:02'],
   );
 });
 
 test('arriving or cancelling ends the late customer’s open offer', async () => {
-  // Line at Second Clinic: W 13:20, Y 13:30 (X is being called). W is first.
+  // Line at Second Clinic: W 13:20, Y 13:32 (X is being called). W is first.
   t.Z = ok(await join(people.Z, second), 201);
   t.U = ok(await join(people.U, second), 201);
-  assert.deepEqual([t.Z.slot, t.U.slot], ['13:40', '13:50']);
+  assert.deepEqual([t.Z.slot, t.U.slot], ['13:44', '13:56']);
   ok(await post(`/businesses/${second._id}/queue/next`, owner2)); // X done; the walk-in (13:20) is called
   ok(await late(people.Y, t.Y)); // Y is first in line now
   assert.equal(String((await offerOf(t.Y)).offeredTo), t.Z._id);

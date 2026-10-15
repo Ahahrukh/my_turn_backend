@@ -7,6 +7,9 @@
 //   taken  a slot-holding token overlaps it (see FREED_STATUSES)
 //   free   anything else: any free slot can be booked, including gaps between bookings
 // The default for "give me the next slot" is the earliest free slot. Cancelled and no-show tokens free their slot.
+//
+// Appointments and walk-ins hold grid slots. Queue tokens hold an exact 10-minute turn at any whole minute (firstGap,
+// spec 1.1a), so `taken` is decided by interval overlap: a grid slot that a queue turn overlaps is never offered.
 import { Token } from '../../models/index.js';
 import { addDays, localNow, now as clockNow, toTime, zonedDate } from '../../common/time.js';
 import { sessionsFor, timezoneOf, APPOINTMENT_DAYS_AHEAD } from './hours.js';
@@ -25,6 +28,9 @@ const bookedRange = (booking, timeZone) => {
   return { start: toTime(start.minutes), end: toTime(end.minutes), startAt: booking.slotStart, endAt: booking.slotEnd };
 };
 const plain = ({ status, ...slot }) => slot;
+const MINUTE = 60000;
+/** `ms` rounded up to a whole minute (epoch milliseconds). */
+export const ceilMinute = (ms) => Math.ceil(ms / MINUTE) * MINUTE;
 
 /**
  * Pure availability for one business-day.
@@ -102,6 +108,30 @@ export function computeAvailability(business, date, bookings, at = clockNow()) {
     next,
   };
 }
+/**
+ * Pure: the earliest whole minute at or after `from` where a SLOT_MINUTES turn fits on `date`, inside one of the day's
+ * sessions (ending by its end) and overlapping none of `bookings` (the day's slot-holding tokens,
+ * `{ slotStart, slotEnd }`). A turn that collides with a booking moves to that booking's end and is tried again; one
+ * that would run past its session moves to the next session's start. Returns the turn's start (a Date), or null when
+ * nothing fits that day. Gaps shorter than SLOT_MINUTES are skipped. Queue turns use it (queue.logic.queueTurn).
+ */
+export function firstGap(business, date, bookings, from) {
+  const timeZone = timezoneOf(business),
+    length = SLOT_MINUTES * MINUTE;
+  const held = bookings.map((b) => [new Date(b.slotStart).getTime(), new Date(b.slotEnd).getTime()]);
+  const earliest = ceilMinute(from.getTime());
+  for (const { start, end } of sessionsFor(business, date)) {
+    const startMs = zonedDate(date, start, timeZone).getTime(),
+      endMs = startMs + (end - start) * MINUTE;
+    let at = Math.max(earliest, startMs);
+    while (at + length <= endMs) {
+      const clashes = held.filter(([heldFrom, heldTo]) => heldFrom < at + length && heldTo > at);
+      if (!clashes.length) return new Date(at);
+      at = ceilMinute(Math.max(...clashes.map(([, heldTo]) => heldTo)));
+    }
+  }
+  return null;
+}
 /** Every slot of the day, in order, with its status. */
 export const allSlots = (availability) => availability.sessions.flatMap((s) => s.slots);
 /** The slots a booking may take right now: every free slot of the day. */
@@ -122,8 +152,11 @@ export const summaryOf = (a) => ({
 
 // ---------- Database reads ----------
 const holdsSlot = { status: { $nin: FREED_STATUSES }, slotStart: { $type: 'date' } };
-/** The day's slot-holding tokens of one business (`exceptId` leaves one token out, for rescheduling it). */
-function bookingsFor(businessId, date, { session, exceptId } = {}) {
+/**
+ * The day's slot-holding tokens of one business as `{ slotStart, slotEnd }` (`exceptId` leaves one token out, for
+ * rescheduling it). Inside a booking transaction pass its `session`, so the choice is made on the transaction's snapshot.
+ */
+export function bookingsFor(businessId, date, { session, exceptId } = {}) {
   return Token.find({
     business: businessId,
     serviceDay: date,
@@ -134,11 +167,19 @@ function bookingsFor(businessId, date, { session, exceptId } = {}) {
     .session(session || null)
     .lean();
 }
-export async function availabilityFor(business, date, options) {
-  return computeAvailability(business, date, await bookingsFor(business._id, date, options));
+/** One read of the day's timeline: `{ bookings, availability }` (bookingsFor + computeAvailability). */
+export async function timelineFor(business, date, options) {
+  const bookings = await bookingsFor(business._id, date, options);
+  return { bookings, availability: computeAvailability(business, date, bookings) };
 }
-/** Today's full availability (computeAvailability) for many businesses with one query: Map of business id → it. */
-export async function todayAvailabilities(businesses) {
+export async function availabilityFor(business, date, options) {
+  return (await timelineFor(business, date, options)).availability;
+}
+/**
+ * Today's timeline for many businesses with one query: Map of business id → `{ day, at, bookings, availability }`
+ * (`at` is the one clock reading used for all of them; `availability` is computeAvailability).
+ */
+export async function todayTimelines(businesses) {
   if (!businesses.length) return new Map();
   const at = clockNow();
   const days = new Map(businesses.map((b) => [String(b._id), localNow(timezoneOf(b), at).day]));
@@ -153,15 +194,8 @@ export async function todayAvailabilities(businesses) {
     businesses.map((b) => {
       const id = String(b._id),
         day = days.get(id);
-      return [
-        id,
-        computeAvailability(
-          b,
-          day,
-          rows.filter((r) => String(r.business) === id && r.serviceDay === day),
-          at,
-        ),
-      ];
+      const bookings = rows.filter((r) => String(r.business) === id && r.serviceDay === day);
+      return [id, { day, at, bookings, availability: computeAvailability(b, day, bookings, at) }];
     }),
   );
 }

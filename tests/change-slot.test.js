@@ -60,7 +60,7 @@ after(async () => {
 test('a queue token cannot change its slot: it gets the next turn automatically', async () => {
   const [a, b] = customers;
   tokens.a = ok(await book(a), 201);
-  assert.equal(tokens.a.slot, '09:10'); // placed by the server: 09:00 is within the 2-minute buffer
+  assert.equal(tokens.a.slot, '09:02'); // an exact turn from the server: free now + the 2-minute buffer
   const refusal = [
     409,
     'QUEUE_TOKEN_NO_SLOT',
@@ -73,7 +73,7 @@ test('a queue token cannot change its slot: it gets the next turn automatically'
   ok(await post(`/tokens/${tokens.b._id}/arrive`, b));
   fails(await change(b, tokens.b, { day: TODAY, slot: '10:30' }), ...refusal);
   const stored = await ctx.models.Token.find({ _id: { $in: [tokens.a._id, tokens.b._id] } }).lean();
-  assert.deepEqual(stored.map((t) => t.slot).sort(), ['09:10', '09:20']);
+  assert.deepEqual(stored.map((t) => t.slot).sort(), ['09:02', '09:14']);
   assert.ok(stored.every((t) => !t.rescheduledAt));
   assert.equal(await lastNotice(owner, 'Slot changed'), null);
 });

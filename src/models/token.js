@@ -2,8 +2,11 @@ import { Schema, make, ref } from './common.js';
 
 // Queue token (the prototype's "appointment"). `serviceDay` is the business-local day ("YYYY-MM-DD") the token is for;
 // numbers run 1, 2, 3… per business per service day (in booking order). `active` mirrors ACTIVE_STATUSES so the unique
-// indexes below can enforce "one active token per user per business per day" and "one active token per time slot".
-// `slotStart`/`slotEnd` is the token's time slot (online and walk-in tokens share one timeline); `slot` is its "HH:MM".
+// indexes below can enforce "one active token per user per business per day" and "one active token per time slot"
+// (equal starts; overlapping off-grid queue turns are prevented by serializing bookings per business, see
+// queue.shared.lockTimeline).
+// `slotStart`/`slotEnd` is the 10 minutes the token holds (online and walk-in tokens share one timeline; appointments
+// and walk-ins hold grid slots, queue tokens an exact turn at any whole minute); `slot` is its "HH:MM".
 export const TOKEN_STATUSES = [
   'pending',
   'waiting',
@@ -16,7 +19,8 @@ export const TOKEN_STATUSES = [
   'cancelled',
 ];
 
-// Queue tokens: how the slot was chosen at join (queue.logic.queuePlacement), in minutes. A snapshot, never recomputed.
+// Queue tokens: how the exact turn was chosen at join (queue.logic.queueTurn), in minutes; `queueWaitMinutes` is the
+// clinic wait. A snapshot, never recomputed.
 const queueEstimate = new Schema(
   { queueWaitMinutes: Number, travelMinutes: Number, bufferMinutes: Number, waitMinutes: Number },
   { _id: false },

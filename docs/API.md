@@ -177,7 +177,7 @@ A **business** is the existing Provider record (same collection and ids; `/provi
 | `timezone` | string | IANA |
 | `nextSlotAt` | string \| null | legacy slot booking only |
 | `distanceMeters` | number | only when the request sent coordinates |
-| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes }` (Join Queue placement, section 3.1) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0 |
+| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes, turnAt }` (the exact Join Queue turn, section 3.1; `turnAt` = its ISO start, any whole minute) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0, and "Your turn around 1:25 PM" from `turnAt` (business-local) |
 
 **POST `/businesses` — 201** (Business Setup; owner = caller)
 
@@ -230,10 +230,10 @@ Slots are generated automatically from each day's sessions in **10-minute** piec
 | status | meaning |
 |---|---|
 | `free` | can be booked, **including gaps** between bookings (e.g. 11:50 free between 11:40 and 12:00) |
-| `taken` | a token holds it (any status except `cancelled`/`no_show`, online or offline) |
+| `taken` | a token's 10 minutes overlap it (any status except `cancelled`/`no_show`, online or offline). Queue turns start at any whole minute, so one turn (e.g. 13:25–13:35) makes two grid slots `taken` |
 | `past` | it starts before now (a slot already running is past) |
 
-Appointments and walk-ins can book any free slot (`slotStart`); without one they take the **earliest free** slot. **Queue tokens are placed by the server** (section 3.1): the first free slot at or after now + the wait for the first free slot + travel + 2 minutes, so a free slot right now can stay a gap for a walk-in. A cancelled or no-show token frees its slot at once (it becomes a free gap). Bookable days: today and the next two days. Clients hide `past` slots and show `taken` ones disabled.
+Appointments and walk-ins can book any free slot (`slotStart`) of the 10-minute grid; without one they take the **earliest free** slot. **Queue tokens get an exact turn from the server** (section 3.1), not a grid slot: 10 minutes from the first whole minute at or after now + the clinic wait + travel + 2 minutes where 10 minutes fit, so they can sit between grid slots and the grid slots they overlap are `taken`. No two tokens of a business ever overlap. A cancelled or no-show token frees its time at once (it becomes a free gap). Bookable days: today and the next two days. Clients hide `past` slots and show `taken` ones disabled.
 
 Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO }` (local times plus the exact instants); slots in `sessions[].slots` add `status`.
 
@@ -261,7 +261,7 @@ Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO 
 | `sessions[].next`, `remaining` | the session's first 5 free slots and how many are free |
 | `next` | the day's first 5 free slots (across sessions); `next[0]` is what "take the next slot" gets |
 | `lastBooked` | the latest booking of the session `next[0]` is in (the day's latest when nothing is free), or `null` |
-| `remainingToday` | free slots left on `date` |
+| `remainingToday` | free grid slots left on `date` (a slot a queue turn overlaps is not free; queue turns can still fit between grid slots, so check `queueEstimate` / the estimate for the queue) |
 | `isClosed` | no sessions that day (closed weekday) |
 | `isFull` | open, not over, but no free slot left |
 | `hasEnded` | every session of the day is over |
@@ -416,7 +416,7 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 
 Calling anyone (Call Next or call) first **completes** whoever is still `called` that day. The line order is by time slot (`slotStart`, then number): `arrived`, `waiting` and `confirmed` tokens; `pending` is never in the line. An arrived customer can be called out of turn with `/tokens/:id/call`. After every queue change each customer in today's line with `TURN_ALERT_AHEAD` (default 3) or fewer people ahead gets one turn notification "It's almost your turn" (once per token). Repeating an action that already happened returns the token unchanged; any other invalid move is `409 INVALID_STATE` with a user-facing message.
 
-**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes` follows `leaveBy`: queue tokens `max(estimatedWaitMinutes − travelMinutes (0 when unknown) − 2, 0)`, appointments `max(estimatedWaitMinutes − 10, 0)`. For someone joining the queue now use `GET /businesses/:id/queue/estimate` (3.1); queue stats' `estimatedWaitMinutes` is still the minutes until `nextSlot`.
+**Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes` follows `leaveBy`: queue tokens `max(estimatedWaitMinutes − travelMinutes (0 when unknown) − 2, 0)`, appointments `max(estimatedWaitMinutes − 10, 0)`. It works the same for exact queue turns and grid slots. For someone joining the queue now use `GET /businesses/:id/queue/estimate` (3.1); queue stats' `estimatedWaitMinutes` is the clinic wait (the estimate's `queueWaitMinutes`).
 
 **Token shape**
 
@@ -426,14 +426,14 @@ Calling anyone (Call Next or call) first **completes** whoever is still `called`
 | `tokenCode` | `"TKN910MT"`: **show this big everywhere a token appears**. `TKN` + 3 random digits + `MT`, unique per business per service day (also on walk-ins); `null` only on tokens made before codes existed |
 | `tokenNumber`, `tokenLabel` | `7`, `"A7"`: the internal booking sequence (kept for ordering and older clients) |
 | `type` | `queue` or `appointment` |
-| `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and its time slot (`"11:20"`, ISO start and end); older tokens may have no slot |
+| `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and its 10 minutes (`"11:20"`, ISO start and end): a grid slot for appointments and walk-ins, an exact turn at any whole minute for queue joins (`"13:25"`); older tokens may have no slot |
 | `status` | see above |
 | `customerName`, `customerPhone?`, `isWalkIn`, `note?` | name/mobile are snapshots taken at booking |
 | `distanceMeters`, `travelMinutes` | number \| null: road distance and minutes to reach the business from the customer's location (sent with the booking or the refresh, else the profile location); `null` without a location (walk-ins) |
 | `travelSource` | `"google"` (Routes API computeRoutes, driving, TRAFFIC_AWARE live traffic) \| `"estimate"` (straight line × 1.3 at 20 km/h, used without a key or when Google fails or takes over 3 s) \| `null` |
 | `travelComputedAt` | when travel was last computed (ISO) or `null` |
 | `leaveBy` | ISO or `null`: queue tokens `slotStart − travelMinutes − 2 min`, appointments `slotStart − travelMinutes − 10 min` (null without a slot or a travel time). Highlight it within 10 minutes |
-| `queueEstimate` | queue tokens joined by a customer: `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`, the placement at join (a snapshot; `travelMinutes` is `0` when no location was known); `null` for appointments, walk-ins and older tokens |
+| `queueEstimate` | queue tokens joined by a customer: `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`, how the turn was chosen at join (a snapshot; `queueWaitMinutes` is the clinic wait, `travelMinutes` is `0` when no location was known; the turn itself is `slotStart`); `null` for appointments, walk-ins and older tokens |
 | `lateAt`, `lateMoves` | "Running late": when the customer used it (ISO or `null`) and how many times (`0` or `1`) |
 | `canMoveLate` | customer views only: `POST /tokens/:id/late` is allowed right now (3.3). Show "Running late? Move me to the next turn" when `true` |
 | `lateOffer` | customer views only, on a token that ran late: its latest turn offer, `{ "status": "open", "expiresAt": ISO }`, `{ "status": "taken", "endedReason": "taken" }` or `{ "status": "ended", "endedReason": "nobody" \| "arrived" \| "cancelled" \| "given" }` (also `ended` / `nobody` when nobody else was waiting); `null` otherwise |
@@ -465,24 +465,24 @@ Example (customer view, abbreviated):
 {"type":"appointment","day":"2026-10-06","slotStart":"2026-10-06T04:30:00Z","note":"Optional, ≤500 characters","idempotencyKey":"UUID"}
 ```
 
-`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token takes a **time slot** (section 2.1):
+`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token holds **10 minutes** of the day (section 2.1):
 
-- **Join Queue (`type: queue`) has no time picker: the server places the token.** With now = the server clock and `free` = today's free slots starting at or after now:
-  - `queueWaitMinutes` = minutes until `free[0]` starts (0 if it starts now);
+- **Join Queue (`type: queue`) has no time picker: the server gives the token an exact turn** (spec 1.1a, not a grid slot). With now = the server clock rounded up to the whole minute, and a *gap* = the first whole minute at or after a time where 10 minutes fit inside a session without overlapping any token (a collision moves to that token's end; past a session's end it moves to the next session's start):
+  - `queueWaitMinutes` (the clinic wait) = minutes from now until the gap at now; **0 when the doctor is free now**;
   - `travelMinutes` from the sent `latitude`/`longitude`, else the profile location (Google Routes, falling back to the straight-line estimate); 0 without either;
   - target = now + `queueWaitMinutes` + `travelMinutes` + **2 minutes** (`QUEUE_BUFFER_MINUTES`);
-  - the token gets the **first free slot starting at or after the target**; `waitMinutes` = minutes until it starts ("Your turn in about N min").
+  - the turn is the **gap at the target**, `slotStart` to `slotStart + 10 min`, at any whole minute (`slot` = its `"HH:MM"`); `waitMinutes` = minutes until it starts ("Your turn in about N min").
 
-  Example: the next free turn is in 10 min and travel is 10 min, so the target is 22 min from now; with 10-minute slots the first free start at or after that is 30 min away. The token stores `queueEstimate` (the four numbers) and the travel fields. **`slotStart` / `slot` are accepted and ignored for queue tokens** (older app versions still send them); a retry with the same key returns the same token. No free slot at or after the target → `409 NO_SLOTS_LEFT` "No queue turns are left today. Book an appointment for another day." (with `details.availability`).
-- **Book Appointment:** `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) may be **any free slot** of that day, gaps included; without it the token takes the earliest free slot. Booking for **today** needs the business to be available now (`availableNow`, section 2); later days only need an open day. Optional `latitude`/`longitude` (JSON numbers, both or neither) are the customer's current location for the travel time (default: the profile location). Token numbers stay sequential in booking order; every token gets a `tokenCode`. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`, `tokenCode`, travel, `leaveBy` and `recommendation`:
+  Example: at 1:21 PM with nobody waiting, a customer 0.5 km away (2 min) gets 0 + 2 + 2 = 4 min, a turn at 1:25 PM; one 1.4 km away (5 min) gets 0 + 5 + 2 = 7 min, 1:28 PM. With three people ahead until 1:51 PM, 0.5 km is 30 + 2 + 2 = 34 min, 1:55 PM. The token stores `queueEstimate` (the four numbers) and the travel fields; the list card, the estimate and the token show the same turn for the same travel. **`slotStart` / `slot` are accepted and ignored for queue tokens** (older app versions still send them); a retry with the same key returns the same token. No gap left today → `409 NO_SLOTS_LEFT` "No queue turns are left today. Book an appointment for another day." (with `details.availability`).
+- **Book Appointment:** `slotStart` (`"HH:MM"` on the token's day, or an ISO date-time; `slot` is the older alias) may be **any free slot** of that day's 10-minute grid, gaps included (a slot a queue turn overlaps is `taken`); without it the token takes the earliest free slot. Booking for **today** needs the business to be available now (`availableNow`, section 2); later days only need an open day. Optional `latitude`/`longitude` (JSON numbers, both or neither) are the customer's current location for the travel time (default: the profile location). Token numbers stay sequential in booking order; every token gets a `tokenCode`. The response is the token, with `slot` ("11:20"), `slotStart`, `slotEnd`, `tokenCode`, travel, `leaveBy` and `recommendation`:
 
 ```json
 {"success":true,"data":{"_id":"…","type":"queue","serviceDay":"2026-10-05","tokenCode":"TKN910MT","tokenNumber":9,"tokenLabel":"A9","status":"waiting",
-  "slot":"11:20","slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","isWalkIn":false,
-  "distanceMeters":2400,"travelMinutes":12,"travelSource":"google","travelComputedAt":"2026-10-05T04:30:00.000Z","leaveBy":"2026-10-05T05:36:00.000Z",
-  "queueEstimate":{"queueWaitMinutes":60,"travelMinutes":12,"bufferMinutes":2,"waitMinutes":80},"lateAt":null,"lateMoves":0,"canMoveLate":false,"lateOffer":null,"offer":null,
+  "slot":"11:14","slotStart":"2026-10-05T05:44:00.000Z","slotEnd":"2026-10-05T05:54:00.000Z","isWalkIn":false,
+  "distanceMeters":2400,"travelMinutes":12,"travelSource":"google","travelComputedAt":"2026-10-05T04:30:00.000Z","leaveBy":"2026-10-05T05:30:00.000Z",
+  "queueEstimate":{"queueWaitMinutes":60,"travelMinutes":12,"bufferMinutes":2,"waitMinutes":74},"lateAt":null,"lateMoves":0,"canMoveLate":false,"lateOffer":null,"offer":null,
   "recommendation":"Please reach 10 minutes before your slot so you don't lose your turn.","…":"…",
-  "live":{"currentToken":null,"isPaused":false,"slotStart":"2026-10-05T05:50:00.000Z","slotEnd":"2026-10-05T06:00:00.000Z","peopleAhead":8,"estimatedWaitMinutes":80,"leaveInMinutes":66,"isYourTurn":false,"isAlmostYourTurn":false}}}
+  "live":{"currentToken":null,"isPaused":false,"slotStart":"2026-10-05T05:44:00.000Z","slotEnd":"2026-10-05T05:54:00.000Z","peopleAhead":8,"estimatedWaitMinutes":74,"leaveInMinutes":60,"isYourTurn":false,"isAlmostYourTurn":false}}}
 ```
 
 Slot errors carry the day's fresh availability (the `GET …/slots` object) so the app can re-render the choices at once:
@@ -491,7 +491,7 @@ Slot errors carry the day's fresh availability (the `GET …/slots` object) so t
 {"success":false,"error":{"code":"SLOT_TAKEN","message":"That time slot has just been booked. Please pick another free slot.","details":{"availability":{"date":"2026-10-05","next":[{"start":"11:30","end":"11:40","startAt":"…","endAt":"…"},"…"],"…":"…"}},"requestId":"…"}}
 ```
 
-Two simultaneous bookings never get the same slot: a queue join or a "take the next slot" booking that loses a race is placed again with fresh availability automatically; one for a specific `slotStart` gets `SLOT_TAKEN`. Reuse the same `idempotencyKey` on retries: the same request returns the original token (status 201); different inputs with that key → `409 IDEMPOTENCY_MISMATCH`.
+Two simultaneous bookings never get the same slot and never overlap: every booking, slot move and swap of a business runs one after another (each transaction first bumps the business's `queueVersion`, so a concurrent one is retried on fresh data). A queue join or a "take the next slot" booking that loses a race is placed again automatically (a queue join may then get `NO_SLOTS_LEFT`); one for a specific `slotStart` gets `SLOT_TAKEN`. Reuse the same `idempotencyKey` on retries: the same request returns the original token (status 201); different inputs with that key → `409 IDEMPOTENCY_MISMATCH`.
 
 | status | code | message |
 |---|---|---|
@@ -505,21 +505,22 @@ Two simultaneous bookings never get the same slot: a queue join or a "take the n
 | 422 | `INVALID_DAY` | appointments: today and the next two days only |
 | 409 | `SLOT_TAKEN` | appointments: `slotStart` is already booked (status `taken`); `details.availability` |
 | 409 | `SLOT_UNAVAILABLE` | appointments: `slotStart` is off the 10-minute grid, past, outside the sessions or not on a bookable day; `details.availability` |
-| 409 | `NO_SLOTS_LEFT` | queue: No queue turns are left today. Book an appointment for another day. (no free slot at or after the placement target). Appointments: All time slots for this day are booked. Please pick another day. / Booking has closed for this day. Please pick another day. `details.availability` |
+| 409 | `NO_SLOTS_LEFT` | queue: No queue turns are left today. Book an appointment for another day. (no 10-minute gap left today at or after the target). Appointments: All time slots for this day are booked. Please pick another day. / Booking has closed for this day. Please pick another day. `details.availability` |
 | 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (one active token per customer per business per service day) |
 | 403 | `SUBSCRIPTION_REQUIRED` | only when `REQUIRE_SUBSCRIPTION=true` |
 
-**GET `/businesses/:businessId/queue/estimate[?latitude=&longitude=]`** (signed in; `lat`/`lng` aliases; both or neither) — what Join Queue would give the caller **now**, computed exactly as joining (above), for the join page's "Your estimate" box (refresh it every 60 s):
+**GET `/businesses/:businessId/queue/estimate[?latitude=&longitude=]`** (signed in; `lat`/`lng` aliases; both or neither) — the exact turn Join Queue would give the caller **now**, computed exactly as joining (above, the same function), for the join page's "Your estimate" box (refresh it every 60 s). At 12:30 PM with the doctor free at 12:40, 10 min of travel: 10 + 10 + 2 → a turn at 12:52:
 
 ```json
 {"queueWaitMinutes":10,"travelMinutes":10,"distanceMeters":2300,"travelSource":"google","bufferMinutes":2,
- "waitMinutes":30,"turnAt":"2026-10-05T07:00:00.000Z","slot":"12:30","leaveBy":"2026-10-05T06:48:00.000Z",
+ "waitMinutes":22,"turnAt":"2026-10-05T07:22:00.000Z","slot":"12:52","leaveBy":"2026-10-05T07:10:00.000Z",
  "peopleAhead":3,"locationUsed":"device"}
 ```
 
 - `locationUsed`: `device` (coordinates sent), `profile` (the profile location) or `none` (neither, or the business has no location). With `none`, travel counts as 0 and `travelMinutes`, `distanceMeters`, `travelSource` are `null` (show "Add your location to include travel time").
 - Travel uses Google Routes with the straight-line fallback (Google answers are cached 5 minutes per place, so polling from the same place does not call Google again).
-- `turnAt` / `slot`: the slot joining would get (ISO, `"HH:MM"`); `waitMinutes`: minutes until it ("Your turn in about 30 min"); `leaveBy` = `turnAt − travelMinutes − 2 min` (travel 0 with `none`), never `null` ("Leave now" once it has passed); `peopleAhead`: tokens in the line before that slot + 1 if someone is being served.
+- `queueWaitMinutes`: the clinic wait ("Next free turn in 10 min"), 0 when the doctor is free now.
+- `turnAt` / `slot`: the exact turn joining would get (ISO, `"HH:MM"`; any whole minute, not the 10-minute grid); `waitMinutes`: minutes until it ("Your turn in about 22 min") = `queueWaitMinutes + travelMinutes + 2` unless that time is taken (then the next gap); minutes count from now rounded up to the minute. `leaveBy` = `turnAt − travelMinutes − 2 min` (travel 0 with `none`), never `null` ("Leave now" once it has passed); `peopleAhead`: tokens in the line before that turn + 1 if someone is being served.
 - Errors are exactly those of joining, with the same messages (table above): `404 BUSINESS_UNAVAILABLE`, `409 NOT_ACCEPTING_TOKENS`, `409 QUEUE_PAUSED`, `409 BUSINESS_CLOSED`, `409 NOT_AVAILABLE`, `409 NO_SLOTS_LEFT`. It does not check the membership or an existing token.
 
 **GET `/tokens/mine?page=1&limit=20[&latitude=&longitude=]`**: `{ active: [token], history: {items: [token], total, page, limit} }`. `active` (up to 50, by day then slot time, each with `live`) feeds the Active/Upcoming tabs (Active = `type: queue` or today; Upcoming = later days); `history` (newest first) holds completed, cancelled, skipped, no-show and expired tokens.
@@ -568,7 +569,7 @@ Two simultaneous bookings never get the same slot: a queue join or a "take the n
  "estimatedWaitMinutes":20,"updatedAt":"2026-10-03T18:44:01.630Z"}
 ```
 
-`estimatedWaitMinutes` = minutes until `nextSlot` starts (what someone booking now waits); when no slot is left it falls back to `(waitingCount + serving) × avgServiceMinutes`. `nowServing` is `null` when nobody is being served. Customer names are never in this public object.
+`estimatedWaitMinutes` = the clinic wait for someone joining the queue now: minutes until the doctor's first free 10 minutes (0 when free now; the same number as the estimate's `queueWaitMinutes`, without travel); when no turn is left today it falls back to `(waitingCount + serving) × avgServiceMinutes`. `nextSlot` is the next free grid slot for an appointment or walk-in (a slot overlapped by a queue turn is not free), so it can be later than the clinic wait. `nowServing` is `null` when nobody is being served. Customer names are never in this public object.
 
 ### 3.2 Business endpoints (owner, or staff with the `queue.manage` permission; reads also accept `appointments.read`)
 
@@ -797,7 +798,7 @@ Each item is the **public provider shape**, used everywhere a provider is shown 
 | `timezone` | string | IANA, e.g. `Asia/Kolkata` |
 | `nextSlotAt` | string \| null | ISO time of the earliest **future `available`** slot, or `null` when there is none. Booked and cancelled slots never count. Always present. |
 | `distanceMeters` | number | only when the request sent coordinates |
-| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes }` (Join Queue placement, section 3.1) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0 |
+| `queueEstimate` | object \| null | **lists only** (`GET /businesses`, `GET /providers`): what joining the queue now would mean for the caller, `{ queueWaitMinutes, travelMinutes, bufferMinutes: 2, waitMinutes, turnAt }` (the exact Join Queue turn, section 3.1; `turnAt` = its ISO start, any whole minute) with the **straight-line** travel estimate (lists never call Google). Origin: the request's `latitude`/`longitude`, else the caller's profile location (`GET /businesses`; `GET /providers` uses only the sent coordinates). `null` without an origin or a business location, and when the queue can't be joined now (not accepting tokens, paused, closed, not available, no turns left). Show `waitMinutes` as the card's "Estimated wait", with "incl. N min travel" when `travelMinutes` > 0, and "Your turn around 1:25 PM" from `turnAt` (business-local) |
 
 Field order in the JSON is not guaranteed. Example search response:
 

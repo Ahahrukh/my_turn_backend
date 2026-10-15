@@ -1,15 +1,16 @@
 // Database helpers shared by the queue services (booking, customer, queue-actions, turn-offers, business-reads, views):
 // the day's live tokens, notifications and turn alerts, the per-business serialized queue change, token lookup and
-// state changes, the customer booking rules, choosing a free time slot (and placing a queue joiner), moving a token to
-// another slot, swapping two tokens' slots and ending turn offers. Pure rules (no database) live in queue.logic.js.
+// state changes, the customer booking rules, choosing a free time slot (and placing a queue joiner at an exact turn),
+// moving a token to another slot, swapping two tokens' slots and ending turn offers. Pure rules (no database) live in
+// queue.logic.js.
 import { Provider, Token, TurnOffer, User, Notification } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
 import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
-import { toMinutes, zonedDate } from '../../common/time.js';
+import { localNow, toMinutes, toTime, zonedDate } from '../../common/time.js';
 import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
-import { allSlots, availabilityFor, offeredSlots } from '../businesses/slots.js';
+import { allSlots, availabilityFor } from '../businesses/slots.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
@@ -17,7 +18,7 @@ import {
   pickTokenCode,
   positionOf,
   queueOrder,
-  queuePlacement,
+  queueTurn,
   todayOf,
 } from './queue.logic.js';
 
@@ -83,14 +84,19 @@ async function alertNearTurn(business, session) {
 }
 
 // ---------- Queue changes ----------
+/**
+ * Bumps the business's `queueVersion` inside `session`. Every transaction that changes the business's timeline (queue
+ * changes, slot moves and swaps, and every new booking: booking.service.bookSlot) does this first, so two of them never
+ * both commit from the same snapshot: the later one meets a write conflict and is retried on fresh data. This is what
+ * keeps exact (off-grid) queue turns from overlapping, since the unique {business, slotStart} index only catches equal
+ * starts.
+ */
+export const lockTimeline = (businessId, session) =>
+  Provider.findOneAndUpdate({ _id: businessId }, { $inc: { queueVersion: 1 } }, { returnDocument: 'after', session });
 /** Runs a queue mutation in a transaction serialized per business (concurrent Call Next / Skip cannot interleave). */
 export async function queueChange(businessId, work) {
   return transaction(async (session) => {
-    const business = await Provider.findOneAndUpdate(
-      { _id: businessId },
-      { $inc: { queueVersion: 1 } },
-      { returnDocument: 'after', session },
-    ).lean();
+    const business = await lockTimeline(businessId, session).lean();
     ensure(business, 404, 'NOT_FOUND', 'Business not found');
     const result = await work(business, session);
     await alertNearTurn(await Provider.findById(businessId).session(session).lean(), session);
@@ -223,11 +229,16 @@ export function pickSlot(availability, requested) {
 /** No queue turn left today for someone joining now (Join Queue and the queue estimate). */
 const noQueueTurns = (availability) =>
   slotError('NO_SLOTS_LEFT', 'No queue turns are left today. Book an appointment for another day.', availability);
-/** The placement of a queue joiner (queue.logic.queuePlacement) in today's `availability`, or 409 NO_SLOTS_LEFT. */
-export function placeInQueue(availability, travelMinutes) {
-  const placement = queuePlacement(offeredSlots(availability), travelMinutes);
-  if (!placement) throw noQueueTurns(availability);
-  return placement;
+/**
+ * The exact turn of a queue joiner (queue.logic.queueTurn) on today's `timeline` (`{ bookings, availability }`, see
+ * slots.timelineFor), as `{ turn, slot }` where `slot` is what the token stores: `{ start: "HH:MM", startAt, endAt }`.
+ * No turn left → 409 NO_SLOTS_LEFT with the day's availability.
+ */
+export function placeInQueue(business, day, { bookings, availability }, travelMinutes) {
+  const turn = queueTurn(business, day, bookings, travelMinutes);
+  if (!turn) throw noQueueTurns(availability);
+  const start = toTime(localNow(timezoneOf(business), turn.turnStart).minutes);
+  return { turn, slot: { start, startAt: turn.turnStart, endAt: turn.turnEnd } };
 }
 /** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
 export const originOf = (user, near) =>
@@ -300,7 +311,9 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
 // ---------- Swapping turns and ending turn offers ----------
 /**
  * Swaps the time slots (`slot`, `slotStart`, `slotEnd`) of two tokens of one day and saves both documents, with any
- * other changes already made to them; numbers and codes stay. The unique {business, slotStart} index of active tokens
+ * other changes already made to them; numbers and codes stay. Both hold 10 minutes (a grid slot or an exact queue
+ * turn), so the day keeps the same set of held intervals and a swap can never create an overlap. The unique
+ * {business, slotStart} index of active tokens
  * is checked on every write, even inside a transaction, so `a` is parked first (its slotStart unset, which takes it out
  * of the partial index), then `b` takes a's slot, then `a` takes b's.
  */

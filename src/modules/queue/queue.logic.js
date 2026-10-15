@@ -1,6 +1,7 @@
 // Pure queue rules (no database access), shared by discovery, booking, the live queue and Call Next.
 import { localNow, now as clockNow } from '../../common/time.js';
 import { availabilityNow, timezoneOf } from '../businesses/hours.js';
+import { SLOT_MINUTES, ceilMinute, firstGap } from '../businesses/slots.js';
 // Active = still in the queue or about to be. Terminal = completed, skipped (can be recalled), no_show, cancelled.
 export const ACTIVE_STATUSES = ['pending', 'waiting', 'confirmed', 'arrived', 'called'];
 // In the line (by time slot). `pending` (an appointment the business has not confirmed) is never in the line.
@@ -91,32 +92,49 @@ export const newJoinerWait = (order, business) =>
   (order.line.length + (order.serving ? 1 : 0)) * (business.avgServiceMinutes || 15);
 
 // ---------- Queue placement (Join Queue without a time picker) ----------
+const MINUTE = 60000;
 /**
- * Where a customer joining the queue now is placed, from today's free slots in order (each starting at or after `at`):
- *   queueWaitMinutes = minutes until the first free slot starts (0 if it starts now)
- *   target           = at + queueWaitMinutes + travelMinutes (0 when unknown) + QUEUE_BUFFER_MINUTES
- *   slot             = the first free slot starting at or after target
- *   waitMinutes      = minutes until that slot starts ("Your turn in about N min")
- * Returns null when no free slot is left or none starts late enough.
+ * The clinic wait for someone joining now: minutes from `at` (rounded up to the whole minute) until the doctor's first
+ * free turn on `day` (slots.firstGap over the day's slot-holding `bookings`), 0 when the doctor is free now; null when
+ * no turn is left that day.
  */
-export function queuePlacement(freeSlots, travelMinutes, at = clockNow()) {
-  if (!freeSlots.length) return null;
-  const queueWaitMinutes = minutesUntil(freeSlots[0].startAt, at);
+export function clinicWaitOf(business, day, bookings, at = clockNow()) {
+  const now = ceilMinute(at.getTime());
+  const free = firstGap(business, day, bookings, new Date(now));
+  return free ? (free.getTime() - now) / MINUTE : null;
+}
+/**
+ * The exact turn a customer joining the queue now gets (spec 1.1a; not a grid slot). With now = `at` rounded up to the
+ * whole minute:
+ *   clinicWaitMinutes = clinicWaitOf (0 when the doctor is free now)
+ *   target            = now + clinicWaitMinutes + travelMinutes (0 when unknown) + QUEUE_BUFFER_MINUTES
+ *   turnStart         = slots.firstGap(target): the first whole minute from the target where a SLOT_MINUTES turn fits
+ *                       in a session without overlapping a booking; turnEnd = turnStart + SLOT_MINUTES
+ *   waitMinutes       = minutes from now until turnStart ("Your turn in about N min")
+ * Returns { clinicWaitMinutes, travelMinutes, bufferMinutes, target, turnStart, turnEnd, waitMinutes }, or null when no
+ * turn is left today. Example: at 1:21 PM with nobody waiting, 2 min of travel gives 0 + 2 + 2 → a turn at 1:25 PM.
+ */
+export function queueTurn(business, day, bookings, travelMinutes, at = clockNow()) {
+  const clinicWaitMinutes = clinicWaitOf(business, day, bookings, at);
+  if (clinicWaitMinutes == null) return null;
+  const now = ceilMinute(at.getTime());
   const travel = travelMinutes ?? 0;
-  const target = at.getTime() + (queueWaitMinutes + travel + QUEUE_BUFFER_MINUTES) * 60000;
-  const slot = freeSlots.find((s) => new Date(s.startAt).getTime() >= target);
-  if (!slot) return null;
+  const target = new Date(now + (clinicWaitMinutes + travel + QUEUE_BUFFER_MINUTES) * MINUTE);
+  const turnStart = firstGap(business, day, bookings, target);
+  if (!turnStart) return null;
   return {
-    slot,
-    queueWaitMinutes,
+    clinicWaitMinutes,
     travelMinutes: travel,
     bufferMinutes: QUEUE_BUFFER_MINUTES,
-    waitMinutes: minutesUntil(slot.startAt, at),
+    target,
+    turnStart,
+    turnEnd: new Date(turnStart.getTime() + SLOT_MINUTES * MINUTE),
+    waitMinutes: (turnStart.getTime() - now) / MINUTE,
   };
 }
-/** The `queueEstimate` snapshot of a placement: `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`. */
-export const estimateOf = ({ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }) => ({
-  queueWaitMinutes,
+/** The `queueEstimate` snapshot of a turn: `{ queueWaitMinutes (= clinicWaitMinutes), travelMinutes, bufferMinutes, waitMinutes }`. */
+export const estimateOf = ({ clinicWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }) => ({
+  queueWaitMinutes: clinicWaitMinutes,
   travelMinutes,
   bufferMinutes,
   waitMinutes,

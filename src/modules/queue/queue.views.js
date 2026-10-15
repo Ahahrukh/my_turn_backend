@@ -5,14 +5,14 @@ import { ensure } from '../../common/errors.js';
 import { localNow, now as clockNow } from '../../common/time.js';
 import { findPublicProviders } from '../providers/providers.service.js';
 import { availabilityNow, openNow } from '../businesses/hours.js';
-import { availabilityFor } from '../businesses/slots.js';
+import { timelineFor } from '../businesses/slots.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
+  clinicWaitOf,
   currentTokenOf,
   lateRefusal,
   leaveByOf,
-  minutesUntil,
   newJoinerWait,
   positionOf,
   queueOrder,
@@ -21,16 +21,21 @@ import {
 } from './queue.logic.js';
 import { liveTokens } from './queue.shared.js';
 
-/** Live queue numbers for one business (cheap enough to poll every 10–15 s). */
+/**
+ * Live queue numbers for one business (cheap enough to poll every 10–15 s). `nextSlot` is the next free grid slot (for
+ * appointments and walk-ins); `estimatedWaitMinutes` is the clinic wait of someone joining the queue now
+ * (queue.logic.clinicWaitOf, the estimate's `queueWaitMinutes`), else newJoinerWait when no turn is left today.
+ */
 export async function queueStats(business, session) {
   const day = todayOf(business);
-  const [tokens, issuedToday, availability] = await Promise.all([
+  const [tokens, issuedToday, { bookings, availability }] = await Promise.all([
     liveTokens(business._id, day, session),
     Token.countDocuments({ business: business._id, serviceDay: day }).session(session || null),
-    availabilityFor(business, day, { session }),
+    timelineFor(business, day, { session }),
   ]);
   const order = queueOrder(tokens);
   const nextSlot = availability.next[0] ?? null;
+  const clinicWait = clinicWaitOf(business, day, bookings);
   return {
     businessId: String(business._id),
     day,
@@ -53,11 +58,12 @@ export async function queueStats(business, session) {
           slotEnd: order.serving.slotEnd ?? null,
         }
       : null,
-    // Someone booking now gets `nextSlot`: their wait is the time until it starts.
+    // An appointment or walk-in booked now gets `nextSlot`; someone joining the queue now waits `estimatedWaitMinutes`
+    // for the doctor to be free (plus their travel and the buffer: GET …/queue/estimate).
     lastBooked: availability.lastBooked,
     nextSlot,
     remainingToday: availability.remainingToday,
-    estimatedWaitMinutes: nextSlot ? minutesUntil(nextSlot.startAt) : newJoinerWait(order, business),
+    estimatedWaitMinutes: clinicWait ?? newJoinerWait(order, business),
     updatedAt: new Date(),
   };
 }

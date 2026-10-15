@@ -1,12 +1,12 @@
 import { Provider, ProviderType, Specialty, Staff, User, Slot, Notification, Token } from '../../models/index.js';
 import { availabilityNow, hoursOf, openNow } from '../businesses/hours.js';
-import { SLOT_MINUTES, offeredSlots, summaryOf, todayAvailabilities } from '../businesses/slots.js';
+import { SLOT_MINUTES, summaryOf, todayTimelines } from '../businesses/slots.js';
 import {
   WAITING_STATUSES,
   currentTokenOf,
   estimateOf,
   queueJoinableNow,
-  queuePlacement,
+  queueTurn,
   todayOf,
 } from '../queue/queue.logic.js';
 import { estimateTravel } from '../travel/travel.service.js';
@@ -70,19 +70,21 @@ const publicStages = () => [
 const doctorCodeOf = (business) =>
   business.type === 'doctor' && business.businessCode ? business.businessCode.replace(/^BUS/, 'MTD') : null;
 /**
- * A list card's queue estimate for someone at `origin` joining now: the Join Queue placement (queue.logic.queuePlacement)
- * with the straight-line travel estimate (never Google, so lists stay cheap), as
- * `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }`; null without an origin or a business location, or
- * when the queue can't be joined now (not taking tokens, paused, closed or not available, no turns left).
+ * A list card's queue estimate for someone at `origin` joining now: the exact Join Queue turn (queue.logic.queueTurn, on
+ * the bookings the list already loaded) with the straight-line travel estimate (never Google, so lists stay cheap), as
+ * `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes, turnAt }` (`turnAt` = the turn's start); null without
+ * an origin or a business location, or when the queue can't be joined now (not taking tokens, paused, closed or not
+ * available, no turns left).
  */
-function listQueueEstimate(business, availability, origin) {
+function listQueueEstimate(business, timeline, origin) {
   const destination = business.location?.coordinates?.length === 2 && {
     longitude: business.location.coordinates[0],
     latitude: business.location.coordinates[1],
   };
-  if (!origin || !destination || !availability || !queueJoinableNow(business)) return null;
-  const placement = queuePlacement(offeredSlots(availability), estimateTravel(origin, destination).travelMinutes);
-  return placement && estimateOf(placement);
+  if (!origin || !destination || !timeline || !queueJoinableNow(business, timeline.at)) return null;
+  const travel = estimateTravel(origin, destination).travelMinutes;
+  const turn = queueTurn(business, timeline.day, timeline.bookings, travel, timeline.at);
+  return turn && { ...estimateOf(turn), turnAt: turn.turnStart };
 }
 /**
  * Adds the live, time-dependent fields to public business records (computed here so every client gets the same answer):
@@ -107,7 +109,7 @@ export async function withLiveState(items, { queueEstimateFrom } = {}) {
     { $group: { _id: { business: '$business', day: '$serviceDay' }, count: { $sum: 1 } } },
   ]);
   const waiting = new Map(counts.map((row) => [`${row._id.business}|${row._id.day}`, row.count]));
-  const availability = await todayAvailabilities(items);
+  const timelines = await todayTimelines(items);
   return items.map(({ currentTokenDay, ...item }) => ({
     ...item,
     hours: hoursOf(item),
@@ -117,9 +119,9 @@ export async function withLiveState(items, { queueEstimateFrom } = {}) {
     currentToken: currentTokenOf({ ...item, currentTokenDay }),
     waitingCount: waiting.get(`${item._id}|${days.get(String(item._id))}`) ?? 0,
     doctorCode: doctorCodeOf(item),
-    availability: summaryOf(availability.get(String(item._id))),
+    availability: summaryOf(timelines.get(String(item._id)).availability),
     ...(queueEstimateFrom !== undefined
-      ? { queueEstimate: listQueueEstimate(item, availability.get(String(item._id)), queueEstimateFrom) }
+      ? { queueEstimate: listQueueEstimate(item, timelines.get(String(item._id)), queueEstimateFrom) }
       : {}),
   }));
 }

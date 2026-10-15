@@ -1,5 +1,6 @@
 // Automatic 10-minute time slots (businesses/slots.js): every slot listed as free | taken | past, gaps bookable, and the
-// business's availability (hours.availabilityNow). The API clock is pinned: Monday 2026-10-05, IST.
+// business's availability (hours.availabilityNow). Queue joins get exact turns (not grid slots); any grid slot such a
+// turn overlaps is taken. The API clock is pinned: Monday 2026-10-05, IST.
 import { before, after, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -211,24 +212,29 @@ test('online and offline share one timeline; offline patients and customers can 
     ['10:30', '11:10', '12:00', '12:10'].map((t) => statusOf(view, t)),
     ['taken', 'free', 'taken', 'free'],
   );
-  // A customer joining the queue is placed by the server: the first free slot (11:10) is 70 min away, + 2 min buffer
-  // (no location) → the first free slot at or after 11:12 is 11:20. Another customer books the gap before 12:00.
+  // A customer joining the queue gets an exact turn from the server: the doctor is first free at 11:10 (70 min away),
+  // + 2 min buffer (no location) → 11:12–11:22, off the 10-minute grid. Another customer books the gap before 12:00.
   const online = ok(await book(users[0]), 201);
   assert.deepEqual(
-    [online.slot, online.slotEnd, online.tokenNumber, online.status],
-    ['11:20', '2026-10-05T06:00:00.000Z', 9, 'waiting'],
+    [online.slot, online.slotStart, online.slotEnd, online.tokenNumber, online.status],
+    ['11:12', '2026-10-05T05:42:00.000Z', '2026-10-05T05:52:00.000Z', 9, 'waiting'],
   );
   const appointment = ok(await bookAt(users[1], '11:50'), 201);
   assert.deepEqual([appointment.slot, appointment.status], ['11:50', 'pending']);
   ok(await post(`/tokens/${appointment._id}/confirm`, owner));
   view = await slots();
-  assert.equal(view.next[0].start, '11:10');
-  assert.equal(view.remainingToday, 36 - 10);
+  // Both grid slots the queue turn overlaps (11:10 and 11:20) are taken, so appointments start again at 11:30.
+  assert.deepEqual(
+    ['11:00', '11:10', '11:20', '11:30'].map((t) => statusOf(view, t)),
+    ['taken', 'taken', 'taken', 'free'],
+  );
+  assert.equal(view.next[0].start, '11:30');
+  assert.equal(view.remainingToday, 36 - 11);
   const list = ok(await get('/businesses?q=slot%20clinic', users[2]));
   const card = list.items[0];
   assert.deepEqual(
     [card.availability.nextSlot.start, card.availability.lastBooked.start, card.availability.remainingToday],
-    ['11:10', '12:00', 26],
+    ['11:30', '12:00', 25],
   );
   assert.equal(card.queueEstimate, null); // no coordinates and no profile location
   assert.equal(card.availability.nextSlots.length, 5);
@@ -237,13 +243,15 @@ test('online and offline share one timeline; offline patients and customers can 
 
 test('slotStart must be a free slot of the day', async () => {
   let error = fails(await bookAt(users[2], '10:30'), 409, 'SLOT_TAKEN');
-  assert.equal(error.details.availability.next[0].start, '11:10');
+  assert.equal(error.details.availability.next[0].start, '11:30');
   assert.equal(error.details.availability.sessions[0].slots.length, 18);
   error = fails(await bookAt(users[2], '11:35'), 409, 'SLOT_UNAVAILABLE'); // off the grid
   assert.ok(error.details.availability.next.length);
   fails(await bookAt(users[2], '14:00'), 409, 'SLOT_UNAVAILABLE'); // between sessions
+  // Grid slots that overlap the 11:12–11:22 queue turn are taken, for appointments and walk-ins alike.
+  fails(await bookAt(users[2], '11:10'), 409, 'SLOT_TAKEN');
   fails(await walkIn({ slotStart: '11:20' }), 409, 'SLOT_TAKEN');
-  assert.equal(ok(await bookAt(users[2], '2026-10-05T05:40:00Z'), 201).slot, '11:10'); // ISO form
+  assert.equal(ok(await bookAt(users[2], '2026-10-05T06:00:00Z'), 201).slot, '11:30'); // ISO form
   // The evening session's slots can be taken too.
   const evening = ok(await bookAt(users[3], '17:00'), 201);
   assert.equal(evening.slot, '17:00');
@@ -256,11 +264,15 @@ test('racing bookings never share a slot', async () => {
   assert.deepEqual(same.map((r) => r.status).sort(), [201, 409]);
   assert.equal(same.find((r) => r.status === 409).body.error.code, 'SLOT_TAKEN');
   const loser = same.find((r) => r.status === 409) === same[0] ? users[4] : users[5];
-  // Racing queue joins are each placed after the first free slot (11:30, 90 min away) + 2 min, one after another.
+  // Racing queue joins are placed one after another: each after the doctor's first free 10-minute gap + 2 min (the
+  // 8-minute gap 11:22–11:30 is too short, so the first gap is 12:10 → 12:12, then 12:22 → 12:24 …).
   const racing = await Promise.all([loser, users[6], users[7], users[8]].map((user) => book(user)));
-  assert.deepEqual(racing.map((r) => ok(r, 201).slot).sort(), ['12:10', '12:20', '12:30', '12:40']);
+  assert.deepEqual(racing.map((r) => ok(r, 201).slot).sort(), ['12:12', '12:24', '12:36', '12:48']);
   const held = await ctx.models.Token.find({ business: business._id, active: true }).lean();
   assert.equal(new Set(held.map((t) => t.slotStart.toISOString())).size, held.length);
+  // No two tokens of the day overlap.
+  const byStart = held.filter((t) => t.serviceDay === DAY).sort((a, b) => a.slotStart - b.slotStart);
+  for (let i = 1; i < byStart.length; i++) assert.ok(byStart[i - 1].slotEnd <= byStart[i].slotStart, String(i));
   assert.equal(new Set(held.map((t) => t.tokenCode)).size, held.length);
   // The database is the last guard: a second active token in a held slot is refused, and so is a repeated code.
   await assert.rejects(
@@ -302,12 +314,14 @@ test('the line, people ahead and the wait follow slot times', async () => {
   assert.deepEqual([live.peopleAhead, live.estimatedWaitMinutes, live.slotStart], [8, 110, '2026-10-05T06:20:00.000Z']);
   const evening = ok(await get('/tokens/mine', users[3])).active[0];
   const eveningLive = ok(await get(`/tokens/${evening._id}`, users[3])).live;
-  // Ahead at 17:00: the seven walk-ins, 11:20, 11:50, 12:00 and the four racers (12:10–12:40).
+  // Ahead at 17:00: the seven walk-ins, 11:12, 11:50, 12:00 and the four racers (12:12–12:48).
   assert.deepEqual([eveningLive.peopleAhead, eveningLive.estimatedWaitMinutes], [14, 420]);
+  // The racers' turns overlap every grid slot from 12:10 to 12:50, so the morning has no appointment slot left and the
+  // doctor's next free 10 minutes are 17:10 (the gaps 11:22–11:30 and 12:58–13:00 are too short).
   const stats = ok(await get(`/businesses/${business._id}/queue`, users[0]));
   assert.deepEqual(
     [stats.nextSlot.start, stats.estimatedWaitMinutes, stats.lastBooked.start, stats.availableNow],
-    ['11:30', 90, '12:40', true],
+    ['17:10', 430, '17:00', true],
   );
   const next = ok(await post(`/businesses/${business._id}/queue/next`, owner));
   assert.equal(next.called.slot, '10:00');
@@ -328,11 +342,12 @@ test('a cancelled slot becomes a free gap that anyone can book', async () => {
 test('past slots are listed as past and cannot be booked', async () => {
   await pinClock(iso('12:47'));
   let view = await slots();
+  // 12:50 has not started, but the 12:48–12:58 queue turn overlaps it.
   assert.deepEqual(
-    ['10:20', '12:30', '12:40', '12:50'].map((t) => statusOf(view, t)),
-    ['past', 'past', 'past', 'free'],
+    ['10:20', '12:30', '12:40', '12:50', '17:10'].map((t) => statusOf(view, t)),
+    ['past', 'past', 'past', 'taken', 'free'],
   );
-  assert.deepEqual(starts(view.next).slice(0, 2), ['12:50', '17:10']);
+  assert.deepEqual(starts(view.next).slice(0, 2), ['17:10', '17:20']);
   await pinClock(new Date(at('12:50').getTime() + 1).toISOString());
   view = await slots();
   assert.equal(view.next[0].start, '17:10');
@@ -366,8 +381,8 @@ test('availability switch: off blocks online booking for today only; staff keep 
   assert.deepEqual([between.availableNow, between.nextAvailableAt, between.canBook], [false, iso('17:00'), false]);
   fails(await book(users[11]), 409, 'NOT_AVAILABLE');
   await pinClock(iso('17:05'));
-  // 17:00 has started and 17:10 is the walk-in's: the first free slot is 17:20 (15 min) + 2 min → 17:30.
-  assert.equal(ok(await book(users[11]), 201).slot, '17:30');
+  // 17:00 has started and 17:10 is the walk-in's: the doctor is free at 17:20 (15 min) + 2 min → a turn at 17:22.
+  assert.equal(ok(await book(users[11]), 201).slot, '17:22');
 });
 
 test('closed days, days outside the window and an ended day', async () => {
