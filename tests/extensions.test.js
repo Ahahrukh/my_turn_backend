@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import mongoose from 'mongoose';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import request from 'supertest';
+import { closeServers, loopback } from './helpers.js';
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-extensions-secret-more-than-32-characters';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1/test';
@@ -38,21 +39,24 @@ before(async () => {
   const { seed } = await import('../scripts/seed.js');
   await seed({ email: 'root@example.com', password: 'Testing-password-123' });
   const { createApp } = await import('../src/app.js');
-  app = createApp({
-    ai: {
-      chat: async (history) => {
-        aiCalls.push(history);
-        if (chatGate) await chatGate;
-        if (failAI) throw new Error('upstream');
-        return 'Complete your profile, then select a membership.';
+  app = await loopback(
+    createApp({
+      ai: {
+        chat: async (history) => {
+          aiCalls.push(history);
+          if (chatGate) await chatGate;
+          if (failAI) throw new Error('upstream');
+          return 'Complete your profile, then select a membership.';
+        },
       },
-    },
-  });
+    }),
+  );
   admin = await login('root@example.com');
   patient = await register('patient@example.com');
   stranger = await register('stranger@example.com');
 });
 after(async () => {
+  await closeServers();
   await mongoose.disconnect();
   await repl?.stop();
 });

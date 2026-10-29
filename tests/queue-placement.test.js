@@ -393,6 +393,7 @@ test('list cards carry a straight-line queueEstimate with the exact turnAt when 
   // Clinic: turns 12:00 … 13:07 leave only gaps under 10 minutes, so the doctor is free at 13:07 (67 min); + 9 min
   // straight-line travel + 2 → a turn at 13:18 (78 min).
   assert.deepEqual(card(clinic._id).queueEstimate, {
+    reachableToday: true,
     queueWaitMinutes: 67,
     travelMinutes: 9,
     bufferMinutes: 2,

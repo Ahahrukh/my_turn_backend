@@ -6,7 +6,7 @@ import {
   currentTokenOf,
   estimateOf,
   queueJoinableNow,
-  queueTurn,
+  queueReach,
   todayOf,
 } from '../queue/queue.logic.js';
 import { estimateTravel } from '../travel/travel.service.js';
@@ -70,11 +70,13 @@ const publicStages = () => [
 const doctorCodeOf = (business) =>
   business.type === 'doctor' && business.businessCode ? business.businessCode.replace(/^BUS/, 'MTD') : null;
 /**
- * A list card's queue estimate for someone at `origin` joining now: the exact Join Queue turn (queue.logic.queueTurn, on
- * the bookings the list already loaded) with the straight-line travel estimate (never Google, so lists stay cheap), as
- * `{ queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes, turnAt }` (`turnAt` = the turn's start); null without
- * an origin or a business location, or when the queue can't be joined now (not taking tokens, paused, closed or not
- * available, no turns left).
+ * A list card's queue estimate for someone at `origin` joining now: the exact Join Queue turn (queue.logic.queueReach,
+ * on the bookings the list already loaded) with the straight-line travel estimate (never Google, so lists stay cheap,
+ * even for long trips), as `{ reachableToday: true, queueWaitMinutes, travelMinutes, bufferMinutes, waitMinutes,
+ * turnAt }` (`turnAt` = the turn's start). Too far for today (spec 1.1b: travel pushes the turn past closing, though
+ * the queue has turns left): `{ reachableToday: false, queueWaitMinutes, travelMinutes, bufferMinutes,
+ * waitMinutes: null, turnAt: null }`. Null without an origin or a business location, or when the queue can't be joined
+ * now (not taking tokens, paused, closed or not available, no turns left even without travel).
  */
 function listQueueEstimate(business, timeline, origin) {
   const destination = business.location?.coordinates?.length === 2 && {
@@ -83,8 +85,8 @@ function listQueueEstimate(business, timeline, origin) {
   };
   if (!origin || !destination || !timeline || !queueJoinableNow(business, timeline.at)) return null;
   const travel = estimateTravel(origin, destination).travelMinutes;
-  const turn = queueTurn(business, timeline.day, timeline.bookings, travel, timeline.at);
-  return turn && { ...estimateOf(turn), turnAt: turn.turnStart };
+  const turn = queueReach(business, timeline.day, timeline.bookings, travel, timeline.at);
+  return turn && { reachableToday: turn.reachableToday, ...estimateOf(turn), turnAt: turn.turnStart };
 }
 /**
  * Adds the live, time-dependent fields to public business records (computed here so every client gets the same answer):

@@ -7,7 +7,7 @@ import request from 'supertest';
 import { start, stop, api, auth, otpLogin, pinClock } from './helpers.js';
 import { pickTokenCode, tokenCodeOf, TOKEN_CODE_PATTERN } from '../src/modules/queue/queue.logic.js';
 // travel.service reads src/config/env.js, so it is imported only after start() has set the test environment.
-let createTravel, estimateTravel, haversineMeters;
+let createTravel, estimateMinutes, estimateTravel, haversineMeters;
 
 const NOON = '2026-10-05T06:30:00.000Z';
 const allDay = [0, 1, 2, 3, 4, 5, 6].map((day) => ({ day, isClosed: false, open: '00:00', close: '23:59' }));
@@ -58,7 +58,8 @@ before(
   async () => {
     google = mockGoogle();
     ctx = await start({}, async () => {
-      ({ createTravel, estimateTravel, haversineMeters } = await import('../src/modules/travel/travel.service.js'));
+      ({ createTravel, estimateMinutes, estimateTravel, haversineMeters } =
+        await import('../src/modules/travel/travel.service.js'));
       return {
         travel: createTravel({ key: 'test-server-key', fetch: (...args) => google.fetch(...args), timeoutMs: 50 }),
       };
@@ -89,13 +90,29 @@ test('token codes: TKN + 3 digits + MT, random among the unused ones', () => {
   );
 });
 
-test('travel estimate: straight line × 1.3 at 20 km/h; Google is used with a key, cached per place, and falls back', async () => {
+test('travel estimate: straight line × 1.3, the first 10 km at 20 km/h and the rest at 60 km/h; Google is used with a key, cached per place, and falls back', async () => {
   const meters = haversineMeters(HOME, { latitude: 12.93, longitude: 77.62 });
   assert.ok(meters > 1900 && meters < 2100, String(meters));
   const estimate = estimateTravel(HOME, { latitude: 12.93, longitude: 77.62 });
   assert.equal(estimate.distanceMeters, Math.round(meters * 1.3));
-  assert.equal(estimate.travelMinutes, Math.ceil(estimate.distanceMeters / (20000 / 60)));
+  assert.equal(estimate.travelMinutes, Math.ceil((estimate.distanceMeters * 60) / 20000)); // under 10 km: 20 km/h
   assert.equal(estimate.travelSource, 'estimate');
+  // Road metres → minutes: at least 1; 20 km/h up to 10 km (30 min), then 60 km/h; rounded up.
+  assert.deepEqual(
+    [0, 1, 500, 1400, 10000, 10001, 16000, 78000, 2460000].map(estimateMinutes),
+    [1, 1, 2, 5, 30, 31, 36, 98, 2480], // 2,460 km = 30 + 2,450 min ≈ 41 h (spec 1.1b)
+  );
+  // 60 km and 1,892 km in a straight line: 77,987 m of road → 98 min; 2,459,576 m → 2,480 min (41 h 20 min).
+  assert.deepEqual(estimateTravel({ latitude: 12.93, longitude: 77.62 }, { latitude: 13.4695, longitude: 77.62 }), {
+    distanceMeters: 77987,
+    travelMinutes: 98,
+    travelSource: 'estimate',
+  });
+  assert.deepEqual(estimateTravel({ latitude: 12.93, longitude: 77.62 }, { latitude: 29.945, longitude: 77.62 }), {
+    distanceMeters: 2459576,
+    travelMinutes: 2480,
+    travelSource: 'estimate',
+  });
   const business = { _id: 'b1', location: { type: 'Point', coordinates: [77.62, 12.93] } };
   assert.equal((await createTravel({ key: '' }).travelFor(HOME, business)).travelSource, 'estimate');
   assert.equal(await createTravel({ key: '' }).travelFor(null, business), null);

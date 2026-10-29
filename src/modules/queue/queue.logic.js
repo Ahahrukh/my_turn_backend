@@ -132,6 +132,32 @@ export function queueTurn(business, day, bookings, travelMinutes, at = clockNow(
     waitMinutes: (turnStart.getTime() - now) / MINUTE,
   };
 }
+/**
+ * queueTurn, telling "too far for today" apart from "no turns left" (spec 1.1b). Returns
+ *   { reachableToday: true, ...queueTurn }  a turn exists for the target;
+ *   { reachableToday: false, clinicWaitMinutes, travelMinutes, bufferMinutes, turnStart: null, turnEnd: null,
+ *     waitMinutes: null }                  too far: travel pushes the target past the day's last turn, but someone
+ *                                          already there would get one (queueTurn with 0 travel, i.e.
+ *                                          firstGap(now + clinic wait + buffer));
+ *   null                                   no turn is left today even without travel.
+ * Example: open until 6 PM, nobody waiting, 98 min away: at 10:00 AM a turn at 11:40 AM; at 4:30 PM too far.
+ */
+export function queueReach(business, day, bookings, travelMinutes, at = clockNow()) {
+  const turn = queueTurn(business, day, bookings, travelMinutes, at);
+  if (turn) return { reachableToday: true, ...turn };
+  const there = travelMinutes ? queueTurn(business, day, bookings, 0, at) : null;
+  return (
+    there && {
+      reachableToday: false,
+      clinicWaitMinutes: there.clinicWaitMinutes,
+      travelMinutes,
+      bufferMinutes: there.bufferMinutes,
+      turnStart: null,
+      turnEnd: null,
+      waitMinutes: null,
+    }
+  );
+}
 /** The `queueEstimate` snapshot of a turn: `{ queueWaitMinutes (= clinicWaitMinutes), travelMinutes, bufferMinutes, waitMinutes }`. */
 export const estimateOf = ({ clinicWaitMinutes, travelMinutes, bufferMinutes, waitMinutes }) => ({
   queueWaitMinutes: clinicWaitMinutes,

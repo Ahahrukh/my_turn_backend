@@ -1,15 +1,21 @@
 // Distance and time to reach a business from the customer's location. Google Routes API computeRoutes (driving,
 // TRAFFIC_AWARE = live traffic) when GOOGLE_MAPS_SERVER_KEY is set; otherwise, or when Google fails or is slow, a
-// straight-line estimate. (The legacy Distance Matrix API can't be enabled on Google Cloud projects created after March 2025.)
-// Points are `{ latitude, longitude }`. Results: `{ distanceMeters, travelMinutes, travelSource: 'google'|'estimate' }`.
+// straight-line estimate (estimateTravel). (The legacy Distance Matrix API can't be enabled on Google Cloud projects
+// created after March 2025.) Points are `{ latitude, longitude }`. Results: `{ distanceMeters, travelMinutes,
+// travelSource: 'google'|'estimate' }`.
 import { env } from '../../config/env.js';
 import { logger } from '../../common/logger.js';
 import { now as clockNow } from '../../common/time.js';
 
 const EARTH_RADIUS_M = 6371000;
-/** Estimate: straight-line distance × ROAD_FACTOR, driven at CITY_SPEED_KMH. */
+/**
+ * Estimate (spec 1.1b): road distance = straight-line distance × ROAD_FACTOR; its first CITY_KM are driven at
+ * CITY_SPEED_KMH and the rest at HIGHWAY_SPEED_KMH.
+ */
 const ROAD_FACTOR = 1.3,
-  CITY_SPEED_KMH = 20;
+  CITY_KM = 10,
+  CITY_SPEED_KMH = 20,
+  HIGHWAY_SPEED_KMH = 60;
 const GOOGLE_TIMEOUT_MS = 3000,
   CACHE_MS = 5 * 60000,
   CACHE_MAX_ENTRIES = 5000;
@@ -23,13 +29,20 @@ export function haversineMeters(a, b) {
     Math.sin(dLat / 2) ** 2 + Math.cos(radians(a.latitude)) * Math.cos(radians(b.latitude)) * Math.sin(dLng / 2) ** 2;
   return 2 * EARTH_RADIUS_M * Math.asin(Math.min(1, Math.sqrt(h)));
 }
+/** Minutes driving `meters` at `kmh` (multiplied first, so whole kilometres give exact minutes). */
+const minutesAt = (meters, kmh) => (meters * 60) / (kmh * 1000);
+/**
+ * Estimated minutes for `distanceMeters` of road: the first CITY_KM at CITY_SPEED_KMH, the rest at HIGHWAY_SPEED_KMH,
+ * rounded up, at least 1. Examples: 1.4 km → 5 min; 78 km → 30 + 68 = 98 min; 2,460 km → 30 + 2,450 min ≈ 41 h.
+ */
+export function estimateMinutes(distanceMeters) {
+  const city = Math.min(distanceMeters, CITY_KM * 1000);
+  return Math.max(1, Math.ceil(minutesAt(city, CITY_SPEED_KMH) + minutesAt(distanceMeters - city, HIGHWAY_SPEED_KMH)));
+}
+/** The straight-line estimate: road distance = haversine × ROAD_FACTOR, time = estimateMinutes. */
 export function estimateTravel(origin, destination) {
   const distanceMeters = Math.round(haversineMeters(origin, destination) * ROAD_FACTOR);
-  return {
-    distanceMeters,
-    travelMinutes: Math.max(1, Math.ceil(distanceMeters / ((CITY_SPEED_KMH * 1000) / 60))),
-    travelSource: 'estimate',
-  };
+  return { distanceMeters, travelMinutes: estimateMinutes(distanceMeters), travelSource: 'estimate' };
 }
 /** A business's GeoJSON location as a point, or null. */
 const pointOf = (location) =>

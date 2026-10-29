@@ -112,7 +112,8 @@ const requestedSlot = (requested) => ({
   choose: ({ availability }) => ({ slot: pickSlot(availability, requested) }),
   specific: requested != null,
 });
-/** A queue joiner's exact turn from today's bookings and their travel time; the token keeps `queueEstimate`. */
+/** A queue joiner's exact turn from today's bookings and their travel time (TOO_FAR_TODAY / NO_SLOTS_LEFT when there is
+ *  none, see placeInQueue); the token keeps `queueEstimate`. */
 const queueSlot = (business, day, travelMinutes) => ({
   choose: (timeline) => {
     const { turn, slot } = placeInQueue(business, day, timeline, travelMinutes);
@@ -281,11 +282,11 @@ export async function walkIn(actor, businessId, input) {
 
 /**
  * GET /businesses/:id/queue/estimate: the exact turn Join Queue would give the caller now (placeInQueue, as joining),
- * with the same business checks as joining (NOT_ACCEPTING_TOKENS, QUEUE_PAUSED, BUSINESS_CLOSED, NOT_AVAILABLE,
- * NO_SLOTS_LEFT). `queueWaitMinutes` is the clinic wait (queue.logic.clinicWaitOf). Travel is from the sent coordinates
- * (`locationUsed: 'device'`), else the profile location (`'profile'`), through travel.travelFor (Google with the
- * straight-line fallback); without either (or when the business has no location) travel counts as 0 and `locationUsed`
- * is `'none'`, with the travel fields null.
+ * with the same checks as joining (NOT_ACCEPTING_TOKENS, QUEUE_PAUSED, BUSINESS_CLOSED, NOT_AVAILABLE, then
+ * TOO_FAR_TODAY, then NO_SLOTS_LEFT). `queueWaitMinutes` is the clinic wait (queue.logic.clinicWaitOf). Travel is from
+ * the sent coordinates (`locationUsed: 'device'`), else the profile location (`'profile'`), through travel.travelFor
+ * (Google with the straight-line fallback); without either (or when the business has no location) travel counts as 0
+ * and `locationUsed` is `'none'`, with the travel fields null.
  */
 export async function queueEstimate(user, businessId, near, travel) {
   const business = await approvedBusiness(businessId);

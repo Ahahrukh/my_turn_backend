@@ -4,6 +4,7 @@ import { randomUUID, createHmac } from 'node:crypto';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import request from 'supertest';
+import { closeServers, loopback } from './helpers.js';
 process.env.NODE_ENV = 'test';
 process.env.JWT_SECRET = 'test-only-secret-with-at-least-32-characters';
 process.env.MONGODB_URI = 'mongodb://127.0.0.1/test';
@@ -120,18 +121,20 @@ before(
     await seed({ email: 'admin@example.com', password: 'Admin-password-123' });
     const { createApp } = await import('../src/app.js');
     services = await import('../src/modules/billing/billing.service.js');
-    app = createApp({
-      gateway: {
-        createOrder: async () => ({ id: `order_${randomUUID().replaceAll('-', '')}` }),
-        fetchPayment: async (id) => payments.get(id),
-      },
-      ai: {
-        questions: async () => {
-          throw new Error('AI unavailable');
+    app = await loopback(
+      createApp({
+        gateway: {
+          createOrder: async () => ({ id: `order_${randomUUID().replaceAll('-', '')}` }),
+          fetchPayment: async (id) => payments.get(id),
         },
-        specialty: async () => null,
-      },
-    });
+        ai: {
+          questions: async () => {
+            throw new Error('AI unavailable');
+          },
+          specialty: async () => null,
+        },
+      }),
+    );
     alice = await register('alice@example.com');
     bob = await register('bob@example.com');
     doctor = await register('doctor@example.com');
@@ -148,6 +151,7 @@ before(
   { timeout: 240000 },
 );
 after(async () => {
+  await closeServers();
   await mongoose.disconnect();
   await repl?.stop();
 });

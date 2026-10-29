@@ -18,7 +18,7 @@ import {
   pickTokenCode,
   positionOf,
   queueOrder,
-  queueTurn,
+  queueReach,
   todayOf,
 } from './queue.logic.js';
 
@@ -229,13 +229,22 @@ export function pickSlot(availability, requested) {
 /** No queue turn left today for someone joining now (Join Queue and the queue estimate). */
 const noQueueTurns = (availability) =>
   slotError('NO_SLOTS_LEFT', 'No queue turns are left today. Book an appointment for another day.', availability);
+/** The joiner's travel pushes their turn past closing, though the queue still has turns today (spec 1.1b). */
+const tooFarToday = (business) =>
+  new ApiError(
+    409,
+    'TOO_FAR_TODAY',
+    `You can't reach ${business.name} before it closes today. Book an appointment for another day.`,
+  );
 /**
- * The exact turn of a queue joiner (queue.logic.queueTurn) on today's `timeline` (`{ bookings, availability }`, see
+ * The exact turn of a queue joiner (queue.logic.queueReach) on today's `timeline` (`{ bookings, availability }`, see
  * slots.timelineFor), as `{ turn, slot }` where `slot` is what the token stores: `{ start: "HH:MM", startAt, endAt }`.
- * No turn left → 409 NO_SLOTS_LEFT with the day's availability.
+ * Too far for today (a turn exists without travel, but not with it) → 409 TOO_FAR_TODAY; no turn left even without
+ * travel → 409 NO_SLOTS_LEFT with the day's availability. The callers run the business checks first.
  */
 export function placeInQueue(business, day, { bookings, availability }, travelMinutes) {
-  const turn = queueTurn(business, day, bookings, travelMinutes);
+  const turn = queueReach(business, day, bookings, travelMinutes);
+  if (turn && !turn.reachableToday) throw tooFarToday(business);
   if (!turn) throw noQueueTurns(availability);
   const start = toTime(localNow(timezoneOf(business), turn.turnStart).minutes);
   return { turn, slot: { start, startAt: turn.turnStart, endAt: turn.turnEnd } };

@@ -130,6 +130,7 @@ test('the spec example at 1:21 PM: 0.5 km → 1:25 PM and 1.4 km → 1:28 PM, th
   );
   // The cards no longer show one rounded wait for everyone: each origin gets its own exact turn.
   assert.deepEqual(await card(users[0], clinic, P05), {
+    reachableToday: true,
     queueWaitMinutes: 0,
     travelMinutes: 2,
     bufferMinutes: 2,
@@ -137,6 +138,7 @@ test('the spec example at 1:21 PM: 0.5 km → 1:25 PM and 1.4 km → 1:28 PM, th
     turnAt: iso('13:25'),
   });
   assert.deepEqual(await card(users[0], clinic, P14), {
+    reachableToday: true,
     queueWaitMinutes: 0,
     travelMinutes: 5,
     bufferMinutes: 2,
@@ -185,6 +187,7 @@ test('three people ahead until 1:51 PM: 0.5 km is 30 + 2 + 2 = 34 min, a turn at
     [30, 2, 2, 34, iso('13:55'), '13:55', 3, iso('13:51')],
   );
   assert.deepEqual(await card(users[1], clinicB, P05), {
+    reachableToday: true,
     queueWaitMinutes: 30,
     travelMinutes: 2,
     bufferMinutes: 2,

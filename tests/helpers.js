@@ -1,10 +1,37 @@
 // Shared setup for the OTP and queue suites: in-memory replica set, seeded catalog, app with a capturing SMS gateway.
 import assert from 'node:assert/strict';
+import http from 'node:http';
 import { MongoMemoryReplSet } from 'mongodb-memory-server';
 import mongoose from 'mongoose';
 import request from 'supertest';
 export const api = '/api/v1';
 export const auth = (user) => ({ Authorization: `Bearer ${user.accessToken}` });
+const servers = new Set();
+/**
+ * The app on its own server, listening on 127.0.0.1 only. supertest's `request(app)` listens on the `::` wildcard and
+ * then connects to 127.0.0.1; on macOS that port may already be bound on 127.0.0.1 by another local process (a dev
+ * server, Gradle…), which then answers instead (empty `{}` 404s). Binding 127.0.0.1 itself rules that out. The server
+ * keeps `locals`, so tests can still reach `app.locals`. Closed by `closeServers()` (and `stop()`).
+ */
+export async function loopback(app) {
+  const server = http.createServer(app);
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  server.locals = app.locals;
+  servers.add(server);
+  return server;
+}
+export async function closeServers() {
+  await Promise.all(
+    [...servers].map((server) => {
+      servers.delete(server);
+      server.closeAllConnections();
+      return new Promise((resolve) => server.close(resolve));
+    }),
+  );
+}
 /** In-memory replica set + seeded catalog + app. Never import src modules that read src/config/env.js before this runs. */
 export async function start(env = {}, adapters = {}) {
   Object.assign(process.env, {
@@ -44,7 +71,7 @@ export async function start(env = {}, adapters = {}) {
   });
   return {
     repl,
-    app,
+    app: await loopback(app),
     sent,
     sms,
     models: await import('../src/models/index.js'),
@@ -57,6 +84,7 @@ export async function pinClock(iso) {
   setClock(iso ? () => new Date(iso) : undefined);
 }
 export async function stop(repl) {
+  await closeServers();
   await mongoose.disconnect();
   await repl?.stop();
 }
