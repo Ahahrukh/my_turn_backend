@@ -113,11 +113,12 @@ export function computeAvailability(business, date, bookings, at = clockNow()) {
  * sessions (ending by its end) and overlapping none of `bookings` (the day's slot-holding tokens,
  * `{ slotStart, slotEnd }`). A turn that collides with a booking moves to that booking's end and is tried again; one
  * that would run past its session moves to the next session's start. Returns the turn's start (a Date), or null when
- * nothing fits that day. Gaps shorter than SLOT_MINUTES are skipped. Queue turns use it (queue.logic.queueTurn).
+ * nothing fits that day. Gaps shorter than `minutes` (default SLOT_MINUTES; a booking with services holds their summed
+ * duration) are skipped. Queue turns use it (queue.logic.queueTurn).
  */
-export function firstGap(business, date, bookings, from) {
+export function firstGap(business, date, bookings, from, minutes = SLOT_MINUTES) {
   const timeZone = timezoneOf(business),
-    length = SLOT_MINUTES * MINUTE;
+    length = minutes * MINUTE;
   const held = bookings.map((b) => [new Date(b.slotStart).getTime(), new Date(b.slotEnd).getTime()]);
   const earliest = ceilMinute(from.getTime());
   for (const { start, end } of sessionsFor(business, date)) {
@@ -131,6 +132,44 @@ export function firstGap(business, date, bookings, from) {
     }
   }
   return null;
+}
+/**
+ * Whether a booking of `minutes` starting at grid slot `slot` fits: every grid slot it covers (the last one partially)
+ * is `free` and it ends by the session's end. 10 minutes always fit in a free slot.
+ */
+export function fitsFrom(availability, slot, minutes) {
+  const session = availability.sessions.find((s) => s.slots.includes(slot));
+  if (!session) return false;
+  const startMs = slot.startAt.getTime(),
+    endMs = startMs + minutes * MINUTE;
+  if (endMs > session.endAt.getTime()) return false;
+  return session.slots.every(
+    (s) => s.status === 'free' || s.startAt.getTime() >= endMs || s.endAt.getTime() <= startMs,
+  );
+}
+/**
+ * The availability for a booking of `minutes`: free grid slots where that length does not fit become `taken`, and
+ * `next`, `remaining`, `remainingToday` and `isFull` follow. With SLOT_MINUTES it is the input unchanged.
+ */
+export function forDuration(availability, minutes) {
+  if (!minutes || minutes <= SLOT_MINUTES) return availability;
+  let remainingToday = 0;
+  const sessions = availability.sessions.map((session) => {
+    const slots = session.slots.map((slot) =>
+      slot.status === 'free' && !fitsFrom(availability, slot, minutes) ? { ...slot, status: 'taken' } : slot,
+    );
+    const free = slots.filter((slot) => slot.status === 'free');
+    remainingToday += free.length;
+    return { ...session, slots, next: free.slice(0, NEXT_SLOT_COUNT).map(plain), remaining: free.length };
+  });
+  const next = sessions.flatMap((s) => s.next).slice(0, NEXT_SLOT_COUNT);
+  return {
+    ...availability,
+    sessions,
+    next,
+    remainingToday,
+    isFull: !availability.isClosed && availability.isBookable && !availability.hasEnded && remainingToday === 0,
+  };
 }
 /** Every slot of the day, in order, with its status. */
 export const allSlots = (availability) => availability.sessions.flatMap((s) => s.slots);

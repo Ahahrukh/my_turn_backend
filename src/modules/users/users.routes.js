@@ -44,6 +44,8 @@ userRoutes.patch(
         sex: sex.optional(),
         photoUrl: url.optional(),
         city: text(100).optional(),
+        // The customer's saved position (the travel origin when a booking sends no coordinates).
+        location: location.optional(),
         preferences: z.object({ turnAlerts: z.boolean() }).strict().optional(),
       })
       .strict()

@@ -1,4 +1,4 @@
-import { Provider, ProviderType, Specialty, Staff, User } from '../../models/index.js';
+import { MAX_SERVICES, Provider, ProviderType, Specialty, Staff, User } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
@@ -8,9 +8,9 @@ import { escapeRegex } from '../../common/regex.js';
 import { searchPublic, detail as publicDetail, withLiveState } from '../providers/providers.service.js';
 import { queueStats } from '../queue/queue.service.js';
 import { availabilityNow, bookableDays, isOpenDayFor } from './hours.js';
-import { availabilityFor, offeredSlots } from './slots.js';
-import { todayOf } from '../queue/queue.logic.js';
-import { originOf } from '../queue/queue.shared.js';
+import { availabilityFor, forDuration, offeredSlots } from './slots.js';
+import { holdMinutesOf, todayOf } from '../queue/queue.logic.js';
+import { bookedServices, originOf } from '../queue/queue.shared.js';
 import { now as clockNow } from '../../common/time.js';
 import {
   EDITABLE_STATUSES,
@@ -176,6 +176,73 @@ export async function update(user, businessId, input) {
   }
   return ownerView(updated);
 }
+// ---------- Services (name, duration, price) ----------
+/** The owner's business for a services change: owner only, not while under review (409 UNDER_REVIEW). */
+async function ownedForServices(user, businessId) {
+  const business = await Provider.findById(businessId).select('owner status type services');
+  ensure(business, 404, 'NOT_FOUND', 'Business not found');
+  ensure(String(business.owner) === String(user._id), 403, 'OWNER_REQUIRED', 'Only the business owner can edit it');
+  if (business.status === 'pending') throw underReview(business);
+  return business;
+}
+const savedView = async (businessId) => ownerView(await Provider.findById(businessId).select(ownerSelect).lean());
+/** POST /businesses/:id/services: adds a service (at most MAX_SERVICES per business, 422 TOO_MANY_SERVICES). */
+export async function addService(user, businessId, input) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    (business.services?.length ?? 0) < MAX_SERVICES,
+    422,
+    'TOO_MANY_SERVICES',
+    `A business can list up to ${MAX_SERVICES} services.`,
+  );
+  const sortOrder = (business.services ?? []).reduce((max, s) => Math.max(max, s.sortOrder ?? 0), 0) + 1;
+  await Provider.updateOne({ _id: business._id }, { $push: { services: { ...input, sortOrder } } });
+  return savedView(business._id);
+}
+/**
+ * POST /businesses/:id/services/defaults: adds the type's starter menu (ProviderType.defaultServices) — every entry
+ * whose name the business does not list yet (case-insensitive), up to MAX_SERVICES. Returns the owner view with
+ * `addedServices` (how many were added). The wizard calls it once for a new business; the editor offers it later.
+ */
+export async function addDefaultServices(user, businessId) {
+  const business = await ownedForServices(user, businessId);
+  const type = await ProviderType.findOne({ key: business.type }).select('defaultServices').lean();
+  const have = new Set((business.services ?? []).map((s) => s.name.trim().toLowerCase()));
+  let sortOrder = (business.services ?? []).reduce((max, s) => Math.max(max, s.sortOrder ?? 0), 0);
+  const room = MAX_SERVICES - (business.services?.length ?? 0);
+  const missing = (type?.defaultServices ?? [])
+    .filter((s) => !have.has(s.name.trim().toLowerCase()))
+    .slice(0, Math.max(room, 0))
+    .map((s) => ({ ...s, sortOrder: ++sortOrder }));
+  if (missing.length) await Provider.updateOne({ _id: business._id }, { $push: { services: { $each: missing } } });
+  return { ...(await savedView(business._id)), addedServices: missing.length };
+}
+/** PATCH /businesses/:id/services/:serviceId: edits name, duration or price (404 NOT_FOUND for an unknown service). */
+export async function updateService(user, businessId, serviceId, input) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    business.services?.some((s) => String(s._id) === serviceId),
+    404,
+    'NOT_FOUND',
+    'Service not found',
+  );
+  const set = Object.fromEntries(Object.entries(input).map(([key, value]) => [`services.$.${key}`, value]));
+  await Provider.updateOne({ _id: business._id, 'services._id': serviceId }, { $set: set });
+  return savedView(business._id);
+}
+/** DELETE /businesses/:id/services/:serviceId. Booked tokens keep their snapshot of the service. */
+export async function removeService(user, businessId, serviceId) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    business.services?.some((s) => String(s._id) === serviceId),
+    404,
+    'NOT_FOUND',
+    'Service not found',
+  );
+  await Provider.updateOne({ _id: business._id }, { $pull: { services: { _id: serviceId } } });
+  return savedView(business._id);
+}
+
 /**
  * GET /businesses: discovery. Each item's `queueEstimate` (the Join Queue wait with straight-line travel) is from the
  * sent coordinates, else the caller's profile location (queue.shared.originOf).
@@ -225,19 +292,25 @@ export async function byCode(code, near) {
 }
 /**
  * Automatic 10-minute time slots for `date` (default: today): every slot of each session with its status
- * (free | taken | past, see slots.js), the next 5 free ones, and the business's effective availability
+ * (free | taken | past, see slots.js; with `minutes` or `services` a free slot the booking's length does not fit from
+ * is `taken`, and `holdMinutes` says the length used), the next 5 free ones, and the business's effective availability
  * (isAvailable, availableNow, availableUntil, nextAvailableAt). `canBook`: a customer can book on `date` right now
  * (today needs availableNow; later days an open, bookable day), with a free slot left. `days` keeps the older shape:
  * every bookable day (or just `date` when given) with its free start times ("HH:MM").
  */
-export async function slots(businessId, { date, day } = {}) {
+export async function slots(businessId, { date, day, minutes, services } = {}) {
   const business = await Provider.findOne({ _id: businessId, status: 'approved' }).lean();
   ensure(business, 404, 'NOT_FOUND', 'Business not found');
+  // The booking's length: the sent services' sum, else `minutes`, else one slot. Longer bookings hide the slots they
+  // would not fit in (slots.forDuration).
+  const hold = services?.length
+    ? bookedServices(business, services).minutes
+    : holdMinutesOf(minutes ? [{ durationMinutes: minutes }] : []);
   const today = todayOf(business);
   const chosen = date ?? day ?? today;
   const list = date || day ? [chosen] : bookableDays(business);
-  const all = await Promise.all(list.map((d) => availabilityFor(business, d)));
-  const availability = all[list.indexOf(chosen)] ?? (await availabilityFor(business, chosen));
+  const all = (await Promise.all(list.map((d) => availabilityFor(business, d)))).map((a) => forDuration(a, hold));
+  const availability = all[list.indexOf(chosen)] ?? forDuration(await availabilityFor(business, chosen), hold);
   const now = availabilityNow(business);
   const canBook =
     business.isAcceptingTokens !== false &&
@@ -248,6 +321,7 @@ export async function slots(businessId, { date, day } = {}) {
   return {
     ...availability,
     ...now,
+    holdMinutes: hold,
     canBook,
     days: list.map((d, i) => ({
       day: d,

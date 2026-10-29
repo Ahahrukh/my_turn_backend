@@ -18,7 +18,7 @@ import {
 import { toMinutes } from '../../common/time.js';
 import { SLOT_MINUTES } from './slots.js';
 import { documentBody } from '../uploads/uploads.routes.js';
-import { businessQueueRoutes } from '../queue/queue.routes.js';
+import { businessQueueRoutes, serviceIdsQuery } from '../queue/queue.routes.js';
 import * as controller from './businesses.controller.js';
 // Seven days (0 = Sunday … 6), each closed or open. An open day is either open–close with an optional break inside the
 // hours, or a list of `sessions` (e.g. 10:00–13:00 and 17:00–20:00) in order and not overlapping; with sessions,
@@ -133,9 +133,40 @@ businessRoutes.patch('/:businessId', params('businessId'), validate(updateBody),
 businessRoutes.get(
   '/:businessId/slots',
   params('businessId'),
-  validate(z.object({ date: day.optional(), day: day.optional() }).strict(), 'query'),
+  validate(
+    z
+      .object({
+        date: day.optional(),
+        day: day.optional(),
+        // The booking's length, as minutes or as the services it is for (their durations add up).
+        minutes: z.coerce.number().int().min(1).max(480).optional(),
+        services: serviceIdsQuery.optional(),
+      })
+      .strict(),
+    'query',
+  ),
   controller.slots,
 );
+// Services (owner; any status except under review). Name, duration in minutes and price in paise.
+const serviceFields = {
+  name: text(80),
+  durationMinutes: z.number().int().min(5).max(480),
+  pricePaise: z.number().int().min(0).max(100000000),
+};
+const serviceBody = z.object(serviceFields).strict();
+const servicePatch = z
+  .object(Object.fromEntries(Object.entries(serviceFields).map(([k, v]) => [k, v.optional()])))
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, 'Send at least one field');
+businessRoutes.post('/:businessId/services', params('businessId'), validate(serviceBody), controller.addService);
+businessRoutes.post('/:businessId/services/defaults', params('businessId'), controller.addDefaultServices);
+businessRoutes.patch(
+  '/:businessId/services/:serviceId',
+  params('businessId', 'serviceId'),
+  validate(servicePatch),
+  controller.updateService,
+);
+businessRoutes.delete('/:businessId/services/:serviceId', params('businessId', 'serviceId'), controller.removeService);
 // Onboarding (owner; documents also for admins with providers.review). Works in any status; changes need draft/rejected.
 businessRoutes.get('/:businessId/required-documents', params('businessId'), controller.requiredDocuments);
 businessRoutes.get('/:businessId/documents', params('businessId'), controller.documents);

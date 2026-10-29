@@ -141,7 +141,7 @@ async function giveTurnIn(business, from, to, session) {
   Object.assign(from, { rescheduledAt: at, alertSentAt: undefined });
   to.alertSentAt = undefined;
   await endOpenOffer(from._id, 'given', session);
-  await swapSlots(from, to, session);
+  await swapSlots(from, to, session, business);
   await callToken(business, to, session);
   await notify(
     [

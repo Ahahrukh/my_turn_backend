@@ -38,9 +38,10 @@ export async function seed({ email, password } = {}) {
       { upsert: true },
     );
   // Token advice and onboarding documents per type: filled in where missing, so later admin edits are kept.
-  for (const [key, { recommendation, requiredDocuments }] of Object.entries(TYPE_CONTENT)) {
+  for (const [key, { recommendation, requiredDocuments, defaultServices }] of Object.entries(TYPE_CONTENT)) {
     await ProviderType.updateOne({ key, recommendation: { $exists: false } }, { $set: { recommendation } });
     await ProviderType.updateOne({ key, requiredDocuments: { $exists: false } }, { $set: { requiredDocuments } });
+    await ProviderType.updateOne({ key, defaultServices: { $exists: false } }, { $set: { defaultServices } });
   }
   const doctorSpecialties = [
     [
@@ -410,6 +411,67 @@ const shopLicence = (required) => ({
   help: 'Either document is fine. Make sure the business name can be read.',
 });
 const REACH_EARLY = 'Please reach 10 minutes before your slot';
+// Starter menus per type (2026-10-29): added to a new business (POST /businesses/:id/services/defaults) with editable
+// prices, so a barber or lab starts with a full list instead of an empty one. `[name, minutes, rupees]`.
+const menu = (rows) =>
+  rows.map(([name, durationMinutes, rupees]) => ({ name, durationMinutes, pricePaise: rupees * 100 }));
+const MENUS = {
+  doctor: menu([
+    ['Consultation', 10, 300],
+    ['Follow-up visit', 10, 200],
+  ]),
+  lab: menu([
+    ['CBC (Complete Blood Count)', 10, 300],
+    ['Blood Sugar (Fasting)', 10, 100],
+    ['Blood Sugar (PP)', 10, 100],
+    ['HbA1c', 10, 500],
+    ['Thyroid Profile (T3, T4, TSH)', 10, 500],
+    ['Lipid Profile', 10, 600],
+    ['Liver Function Test', 10, 700],
+    ['Kidney Function Test', 10, 700],
+    ['Vitamin D', 10, 1200],
+    ['Vitamin B12', 10, 900],
+    ['Urine Routine', 10, 150],
+    ['Pregnancy Test', 10, 150],
+    ['ECG', 15, 300],
+    ['X-Ray Chest', 15, 400],
+    ['Ultrasound Abdomen', 20, 1200],
+    ['Pregnancy Ultrasound', 20, 1500],
+  ]),
+  salon: menu([
+    ['Hair Cut', 30, 300],
+    ['Hair Styling', 30, 400],
+    ['Hair Wash & Blow Dry', 20, 250],
+    ['Hair Color', 60, 1200],
+    ['Hair Spa', 45, 800],
+    ['Facial', 45, 700],
+    ['Clean-up', 30, 400],
+    ['Threading', 10, 50],
+    ['Waxing (Full Arms)', 20, 300],
+    ['Waxing (Full Legs)', 30, 500],
+    ['Manicure', 30, 400],
+    ['Pedicure', 40, 500],
+    ['Bridal Makeup', 120, 5000],
+  ]),
+  barber: menu([
+    ['Hair Cut', 15, 100],
+    ['Beard Trim', 10, 50],
+    ['Hair + Beard', 25, 150],
+    ['Shaving', 15, 60],
+    ['Kids Hair Cut', 15, 80],
+    ['Hair Wash', 10, 50],
+    ['Head Massage', 15, 100],
+    ['Hair Color', 45, 400],
+    ['Facial', 30, 500],
+  ]),
+  mobile_service: menu([
+    ['Screen Replacement', 60, 1500],
+    ['Battery Replacement', 30, 800],
+    ['Charging Port Repair', 45, 600],
+    ['Software Update / Reset', 30, 300],
+    ['Laptop Service', 60, 1000],
+  ]),
+};
 // ProviderType content from the product spec (2026-10-05): the recommendation copied onto tokens and the onboarding list.
 export const TYPE_CONTENT = {
   doctor: {
@@ -441,6 +503,7 @@ export const TYPE_CONTENT = {
         help: 'Optional. Add it if your clinic is registered.',
       },
     ],
+    defaultServices: MENUS.doctor,
   },
   lab: {
     recommendation: `${REACH_EARLY}. Follow any fasting instructions and carry your doctor's prescription.`,
@@ -459,18 +522,22 @@ export const TYPE_CONTENT = {
         help: 'A photo of your lab from the outside, with the name board if you have one.',
       },
     ],
+    defaultServices: MENUS.lab,
   },
   salon: {
     recommendation: `${REACH_EARLY} so you don't lose your turn.`,
     requiredDocuments: [shopLicence(true), PHOTO_ID, SHOP_PHOTO],
+    defaultServices: MENUS.salon,
   },
   barber: {
     recommendation: `${REACH_EARLY} so you don't lose your turn.`,
     requiredDocuments: [shopLicence(true), PHOTO_ID, SHOP_PHOTO],
+    defaultServices: MENUS.barber,
   },
   mobile_service: {
     recommendation: `${REACH_EARLY} and bring your device, charger and bill if you have them.`,
     requiredDocuments: [shopLicence(false), PHOTO_ID, SHOP_PHOTO],
+    defaultServices: MENUS.mobile_service,
   },
 };
 // Public ids for records created before they existed: users "MT…", businesses "BUS…". Existing ids are never changed.

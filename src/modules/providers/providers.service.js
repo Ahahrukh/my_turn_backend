@@ -18,7 +18,7 @@ import { escapeRegex } from '../../common/regex.js';
 import { transaction } from '../../config/database.js';
 // The only provider shape patients see. Never add select:false fields (certificates, registration, review notes) here.
 const publicFields =
-  '_id owner type name address location clinicPhotoUrls specialties bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isAvailable isPaused rating currentToken currentTokenDay';
+  '_id owner type name address location clinicPhotoUrls specialties services bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isAvailable isPaused rating currentToken currentTokenDay';
 const publicProjection = Object.fromEntries(publicFields.split(' ').map((key) => [key, 1]));
 const geoNear = ({ longitude, latitude }, query, maxDistance) => ({
   $geoNear: {
@@ -166,7 +166,7 @@ export async function requireProviderAccess(user, providerId, permission, sessio
 export const catalog = async () => ({
   types: (
     await ProviderType.find({ active: true })
-      .select('key label sortOrder recommendation requiredDocuments')
+      .select('key label sortOrder recommendation requiredDocuments defaultServices')
       .sort({ sortOrder: 1, label: 1 })
       .lean()
   ).map((type) => ({ ...type, requiredDocuments: withRequirement(type.requiredDocuments ?? []) })),

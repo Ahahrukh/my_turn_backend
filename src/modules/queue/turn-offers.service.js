@@ -147,7 +147,7 @@ export async function acceptOffer(user, tokenId) {
     Object.assign(lateToken, { rescheduledAt: at, alertSentAt: undefined });
     // "You're next" below is the taker's turn alert, so the "almost your turn" alert is not sent again on top of it.
     taker.alertSentAt = at;
-    await swapSlots(lateToken, taker, session);
+    await swapSlots(lateToken, taker, session, business);
     await notify(
       [
         {

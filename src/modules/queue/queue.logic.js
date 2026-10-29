@@ -17,6 +17,18 @@ export const OFFER_MINUTES = 3;
 /** "Running late" can be used this many times per token. */
 export const LATE_MOVES_PER_TOKEN = 1;
 export const tokenLabel = (number) => `A${number}`;
+/** The minutes a booking with `services` (`[{ durationMinutes }]`) holds: their sum, at least SLOT_MINUTES. */
+export const holdMinutesOf = (services) =>
+  Math.max(
+    SLOT_MINUTES,
+    (services ?? []).reduce((sum, s) => sum + (s.durationMinutes || 0), 0),
+  );
+/** The minutes a stored token holds (its services' sum, else its slot length, else SLOT_MINUTES). */
+export const holdOf = (token) =>
+  token.totalDurationMinutes ||
+  (token.slotStart && token.slotEnd
+    ? Math.max(SLOT_MINUTES, Math.round((new Date(token.slotEnd) - new Date(token.slotStart)) / 60000))
+    : SLOT_MINUTES);
 // Public token codes: "TKN" + 3 digits + "MT" (TKN910MT), random and unique per business per service day.
 export const TOKEN_CODE_PATTERN = /^TKN\d{3}MT$/;
 const TOKEN_CODE_COUNT = 1000;
@@ -98,9 +110,9 @@ const MINUTE = 60000;
  * free turn on `day` (slots.firstGap over the day's slot-holding `bookings`), 0 when the doctor is free now; null when
  * no turn is left that day.
  */
-export function clinicWaitOf(business, day, bookings, at = clockNow()) {
+export function clinicWaitOf(business, day, bookings, at = clockNow(), minutes = SLOT_MINUTES) {
   const now = ceilMinute(at.getTime());
-  const free = firstGap(business, day, bookings, new Date(now));
+  const free = firstGap(business, day, bookings, new Date(now), minutes);
   return free ? (free.getTime() - now) / MINUTE : null;
 }
 /**
@@ -108,19 +120,20 @@ export function clinicWaitOf(business, day, bookings, at = clockNow()) {
  * whole minute:
  *   clinicWaitMinutes = clinicWaitOf (0 when the doctor is free now)
  *   target            = now + clinicWaitMinutes + travelMinutes (0 when unknown) + QUEUE_BUFFER_MINUTES
- *   turnStart         = slots.firstGap(target): the first whole minute from the target where a SLOT_MINUTES turn fits
- *                       in a session without overlapping a booking; turnEnd = turnStart + SLOT_MINUTES
+ *   turnStart         = slots.firstGap(target): the first whole minute from the target where a turn of `minutes`
+ *                       (default SLOT_MINUTES; the booked services' sum, holdMinutesOf) fits in a session without
+ *                       overlapping a booking; turnEnd = turnStart + minutes
  *   waitMinutes       = minutes from now until turnStart ("Your turn in about N min")
  * Returns { clinicWaitMinutes, travelMinutes, bufferMinutes, target, turnStart, turnEnd, waitMinutes }, or null when no
  * turn is left today. Example: at 1:21 PM with nobody waiting, 2 min of travel gives 0 + 2 + 2 → a turn at 1:25 PM.
  */
-export function queueTurn(business, day, bookings, travelMinutes, at = clockNow()) {
-  const clinicWaitMinutes = clinicWaitOf(business, day, bookings, at);
+export function queueTurn(business, day, bookings, travelMinutes, at = clockNow(), minutes = SLOT_MINUTES) {
+  const clinicWaitMinutes = clinicWaitOf(business, day, bookings, at, minutes);
   if (clinicWaitMinutes == null) return null;
   const now = ceilMinute(at.getTime());
   const travel = travelMinutes ?? 0;
   const target = new Date(now + (clinicWaitMinutes + travel + QUEUE_BUFFER_MINUTES) * MINUTE);
-  const turnStart = firstGap(business, day, bookings, target);
+  const turnStart = firstGap(business, day, bookings, target, minutes);
   if (!turnStart) return null;
   return {
     clinicWaitMinutes,
@@ -128,7 +141,7 @@ export function queueTurn(business, day, bookings, travelMinutes, at = clockNow(
     bufferMinutes: QUEUE_BUFFER_MINUTES,
     target,
     turnStart,
-    turnEnd: new Date(turnStart.getTime() + SLOT_MINUTES * MINUTE),
+    turnEnd: new Date(turnStart.getTime() + minutes * MINUTE),
     waitMinutes: (turnStart.getTime() - now) / MINUTE,
   };
 }
@@ -142,10 +155,10 @@ export function queueTurn(business, day, bookings, travelMinutes, at = clockNow(
  *   null                                   no turn is left today even without travel.
  * Example: open until 6 PM, nobody waiting, 98 min away: at 10:00 AM a turn at 11:40 AM; at 4:30 PM too far.
  */
-export function queueReach(business, day, bookings, travelMinutes, at = clockNow()) {
-  const turn = queueTurn(business, day, bookings, travelMinutes, at);
+export function queueReach(business, day, bookings, travelMinutes, at = clockNow(), minutes = SLOT_MINUTES) {
+  const turn = queueTurn(business, day, bookings, travelMinutes, at, minutes);
   if (turn) return { reachableToday: true, ...turn };
-  const there = travelMinutes ? queueTurn(business, day, bookings, 0, at) : null;
+  const there = travelMinutes ? queueTurn(business, day, bookings, 0, at, minutes) : null;
   return (
     there && {
       reachableToday: false,

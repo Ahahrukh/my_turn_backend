@@ -26,6 +26,18 @@ const queueEstimate = new Schema(
   { _id: false },
 );
 
+// The services the customer picked at booking (a snapshot of Provider.services: a later edit or delete of the service
+// does not change the booking). `totalDurationMinutes` is their sum, the minutes the token holds (at least 10).
+const bookedService = new Schema(
+  {
+    service: { type: Schema.Types.ObjectId, required: true },
+    name: { type: String, required: true },
+    durationMinutes: { type: Number, required: true },
+    pricePaise: { type: Number, required: true },
+  },
+  { _id: false },
+);
+
 export const Token = make(
   'Token',
   {
@@ -52,6 +64,9 @@ export const Token = make(
     travelComputedAt: Date,
     queueEstimate: { type: queueEstimate, default: undefined },
     recommendation: String,
+    services: { type: [bookedService], default: undefined },
+    totalDurationMinutes: Number,
+    totalPricePaise: Number,
     note: String,
     idempotencyKey: String,
     confirmedAt: Date,

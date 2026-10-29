@@ -7,14 +7,18 @@ import { Provider, Token, TurnOffer, User, Notification } from '../../models/ind
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
+import { sameId } from '../../common/ids.js';
 import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { localNow, toMinutes, toTime, zonedDate } from '../../common/time.js';
 import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
-import { allSlots, availabilityFor } from '../businesses/slots.js';
+import { SLOT_MINUTES, allSlots, availabilityFor, bookingsFor, fitsFrom, forDuration } from '../businesses/slots.js';
+import { sessionsFor } from '../businesses/hours.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
   displayCode,
+  holdMinutesOf,
+  holdOf,
   pickTokenCode,
   positionOf,
   queueOrder,
@@ -211,20 +215,28 @@ export function requestedStart(business, day, value) {
   return typeof value === 'string' ? zonedDate(day, toMinutes(value), timezoneOf(business)).getTime() : value.getTime();
 }
 /**
- * The slot a booking takes: the requested one if it is free (any free slot of the day, gaps included), otherwise
- * the earliest free slot. A requested slot that is already booked is SLOT_TAKEN; anything else (off the 10-minute grid,
- * in the past, outside the sessions, not a bookable day) is SLOT_UNAVAILABLE.
+ * The slot a booking of `minutes` (default SLOT_MINUTES) takes: the requested grid slot if it is free and the whole
+ * length fits from it (slots.fitsFrom: the following slots are free too and it ends inside the session), otherwise the
+ * earliest slot where it fits. A requested slot that is booked (or where the length no longer fits) is SLOT_TAKEN;
+ * anything else (off the 10-minute grid, in the past, outside the sessions, not a bookable day) is SLOT_UNAVAILABLE.
+ * Returns `{ start, startAt, endAt }` with `endAt` = `startAt` + `minutes`.
  */
-export function pickSlot(availability, requested) {
+export function pickSlot(availability, requested, minutes = SLOT_MINUTES) {
+  const held = (slot) => ({
+    start: slot.start,
+    startAt: slot.startAt,
+    endAt: new Date(slot.startAt.getTime() + minutes * 60000),
+  });
+  const fitted = forDuration(availability, minutes);
   if (requested == null) {
-    if (!availability.next[0]) throw noSlotsLeft(availability);
-    return availability.next[0];
+    if (!fitted.next[0]) throw noSlotsLeft(fitted);
+    return held(fitted.next[0]);
   }
   const slot = allSlots(availability).find((s) => s.startAt.getTime() === requested);
-  if (slot?.status === 'free') return slot;
-  if (slot?.status === 'taken')
-    throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick another free slot.', availability);
-  throw slotError('SLOT_UNAVAILABLE', 'That time is not available. Please pick one of the free slots.', availability);
+  if (slot?.status === 'free' && fitsFrom(availability, slot, minutes)) return held(slot);
+  if (slot?.status === 'taken' || slot?.status === 'free')
+    throw slotError('SLOT_TAKEN', 'That time slot has just been booked. Please pick another free slot.', fitted);
+  throw slotError('SLOT_UNAVAILABLE', 'That time is not available. Please pick one of the free slots.', fitted);
 }
 /** No queue turn left today for someone joining now (Join Queue and the queue estimate). */
 const noQueueTurns = (availability) =>
@@ -237,18 +249,54 @@ const tooFarToday = (business) =>
     `You can't reach ${business.name} before it closes today. Book an appointment for another day.`,
   );
 /**
- * The exact turn of a queue joiner (queue.logic.queueReach) on today's `timeline` (`{ bookings, availability }`, see
- * slots.timelineFor), as `{ turn, slot }` where `slot` is what the token stores: `{ start: "HH:MM", startAt, endAt }`.
+ * The exact turn of `minutes` (default SLOT_MINUTES) for a queue joiner (queue.logic.queueReach) on today's `timeline`
+ * (`{ bookings, availability }`, see slots.timelineFor), as `{ turn, slot }` where `slot` is what the token stores:
+ * `{ start: "HH:MM", startAt, endAt }`.
  * Too far for today (a turn exists without travel, but not with it) → 409 TOO_FAR_TODAY; no turn left even without
  * travel → 409 NO_SLOTS_LEFT with the day's availability. The callers run the business checks first.
  */
-export function placeInQueue(business, day, { bookings, availability }, travelMinutes) {
-  const turn = queueReach(business, day, bookings, travelMinutes);
+export function placeInQueue(business, day, { bookings, availability }, travelMinutes, minutes = SLOT_MINUTES) {
+  const turn = queueReach(business, day, bookings, travelMinutes, undefined, minutes);
   if (turn && !turn.reachableToday) throw tooFarToday(business);
   if (!turn) throw noQueueTurns(availability);
   const start = toTime(localNow(timezoneOf(business), turn.turnStart).minutes);
   return { turn, slot: { start, startAt: turn.turnStart, endAt: turn.turnEnd } };
 }
+// ---------- Services ----------
+/**
+ * The business's services for the ids a booking sends (`serviceIds`, unique), as the token snapshots them
+ * (`{ service, name, durationMinutes, pricePaise }`), with the totals. 422 INVALID_SERVICE for an id the business does
+ * not offer. Without ids: `{ services: undefined, totalDurationMinutes: undefined, totalPricePaise: undefined,
+ * minutes: SLOT_MINUTES }`.
+ */
+export function bookedServices(business, serviceIds) {
+  if (!serviceIds?.length)
+    return { services: undefined, totalDurationMinutes: undefined, totalPricePaise: undefined, minutes: SLOT_MINUTES };
+  const offered = new Map((business.services ?? []).map((s) => [String(s._id), s]));
+  const services = serviceIds.map((id) => {
+    const found = offered.get(String(id));
+    ensure(found, 422, 'INVALID_SERVICE', 'Choose services this business offers.');
+    return {
+      service: found._id,
+      name: found.name,
+      durationMinutes: found.durationMinutes,
+      pricePaise: found.pricePaise,
+    };
+  });
+  return {
+    services,
+    totalDurationMinutes: services.reduce((sum, s) => sum + s.durationMinutes, 0),
+    totalPricePaise: services.reduce((sum, s) => sum + s.pricePaise, 0),
+    minutes: holdMinutesOf(services),
+  };
+}
+/** Whether two bookings name the same services (order ignored), for idempotent retries. */
+export const sameServices = (token, serviceIds) => {
+  const stored = (token.services ?? []).map((s) => String(s.service)).sort();
+  const sent = (serviceIds ?? []).map(String).sort();
+  return stored.length === sent.length && stored.every((id, i) => id === sent[i]);
+};
+
 /** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
 export const originOf = (user, near) =>
   near?.latitude !== undefined && near?.longitude !== undefined
@@ -281,7 +329,11 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
       const requested = requestedStart(business, input.day, input.slotStart ?? input.slot);
       const isCurrent = (start) => start != null && token.slotStart?.getTime() === start;
       if (refuseSameSlot && isCurrent(requested)) throw sameSlotError();
-      const slot = pickSlot(await availabilityFor(business, input.day, { session, exceptId: token._id }), requested);
+      const slot = pickSlot(
+        await availabilityFor(business, input.day, { session, exceptId: token._id }),
+        requested,
+        holdOf(token),
+      );
       if (refuseSameSlot && isCurrent(slot.startAt.getTime())) throw sameSlotError();
       if (token.user && (await hasActiveToken(business._id, token.user, input.day, session, token._id)))
         throw alreadyActive();
@@ -318,21 +370,55 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
 }
 
 // ---------- Swapping turns and ending turn offers ----------
+const swapNotPossible = () =>
+  new ApiError(409, 'SWAP_NOT_POSSIBLE', 'These two turns have different lengths and cannot be swapped right now.');
+/** Whether `[startMs, endMs)` lies inside one of the day's sessions. */
+function insideSession(business, day, startMs, endMs) {
+  const timeZone = timezoneOf(business);
+  return sessionsFor(business, day).some(({ start, end }) => {
+    const sessionStart = zonedDate(day, start, timeZone).getTime();
+    return startMs >= sessionStart && endMs <= sessionStart + (end - start) * 60000;
+  });
+}
 /**
- * Swaps the time slots (`slot`, `slotStart`, `slotEnd`) of two tokens of one day and saves both documents, with any
- * other changes already made to them; numbers and codes stay. Both hold 10 minutes (a grid slot or an exact queue
- * turn), so the day keeps the same set of held intervals and a swap can never create an overlap. The unique
- * {business, slotStart} index of active tokens
- * is checked on every write, even inside a transaction, so `a` is parked first (its slotStart unset, which takes it out
- * of the partial index), then `b` takes a's slot, then `a` takes b's.
+ * Swaps the time slots (`slot`, `slotStart`) of two tokens of one day and saves both documents, with any other changes
+ * already made to them; numbers and codes stay. Each token keeps its own length (`slotEnd` = the new start + its
+ * minutes): with equal lengths the day keeps the same set of held intervals; with different lengths (services) the
+ * new intervals are checked against the day's other bookings and the sessions, and 409 SWAP_NOT_POSSIBLE refuses a
+ * swap that would overlap or run past closing. The unique {business, slotStart} index of active tokens is checked on
+ * every write, even inside a transaction, so `a` is parked first (its slotStart unset, which takes it out of the
+ * partial index), then `b` takes a's slot, then `a` takes b's.
  */
-export async function swapSlots(a, b, session) {
-  const slotOf = (t) => ({ slot: t.slot, slotStart: t.slotStart, slotEnd: t.slotEnd });
-  const [fromA, fromB] = [slotOf(a), slotOf(b)];
+export async function swapSlots(a, b, session, business) {
+  const minutesA = holdOf(a),
+    minutesB = holdOf(b);
+  const startA = new Date(a.slotStart).getTime(),
+    startB = new Date(b.slotStart).getTime();
+  if (minutesA !== minutesB) {
+    const next = [
+      [startB, startB + minutesA * 60000],
+      [startA, startA + minutesB * 60000],
+    ];
+    const [others, owner] = await Promise.all([
+      bookingsFor(a.business, a.serviceDay, { session }),
+      business ?? Provider.findById(a.business).session(session).lean(),
+    ]);
+    const rest = others.filter((t) => !sameId(t._id, a._id) && !sameId(t._id, b._id));
+    const clash = next.some(
+      ([from, to]) =>
+        !insideSession(owner, a.serviceDay, from, to) ||
+        rest.some((t) => t.slotStart.getTime() < to && t.slotEnd.getTime() > from),
+    );
+    if (clash) throw swapNotPossible();
+  }
+  const [fromA, fromB] = [
+    { slot: a.slot, slotStart: a.slotStart },
+    { slot: b.slot, slotStart: b.slotStart },
+  ];
   await Token.updateOne({ _id: a._id }, { $unset: { slotStart: '' } }, { session });
-  Object.assign(b, fromA);
+  Object.assign(b, fromA, { slotEnd: new Date(startA + minutesB * 60000) });
   await b.save({ session });
-  Object.assign(a, fromB);
+  Object.assign(a, fromB, { slotEnd: new Date(startB + minutesA * 60000) });
   await a.save({ session });
 }
 /** Ends the open turn offer of a late token, if there is one (`reason`: TurnOffer endedReason). */

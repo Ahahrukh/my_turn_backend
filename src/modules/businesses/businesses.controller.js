@@ -24,3 +24,11 @@ export const attachDocument = handle(
 export const removeDocument = handle((req) =>
   onboarding.removeDocument(req.user, req.params.businessId, req.params.documentId, uploadContext(req)),
 );
+export const addService = handle((req) => service.addService(req.user, req.params.businessId, req.input.body), 201);
+export const addDefaultServices = handle((req) => service.addDefaultServices(req.user, req.params.businessId));
+export const updateService = handle((req) =>
+  service.updateService(req.user, req.params.businessId, req.params.serviceId, req.input.body),
+);
+export const removeService = handle((req) =>
+  service.removeService(req.user, req.params.businessId, req.params.serviceId),
+);

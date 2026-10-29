@@ -29,7 +29,17 @@ const businessDocument = new Schema({
   uploadedAt: Date,
 });
 
+// A service the business offers (salon: Haircut 15 min ₹100; lab: Thyroid test 20 min ₹400). Customers pick one or
+// more when booking; the token snapshots them (Token.services) and holds the summed duration.
+const service = new Schema({
+  name: { type: String, required: true },
+  durationMinutes: { type: Number, required: true, min: 1 },
+  pricePaise: { type: Number, required: true, min: 0 },
+  sortOrder: { type: Number, default: 0 },
+});
+
 export const BUSINESS_STATUSES = ['draft', 'pending', 'approved', 'rejected', 'suspended'];
+export const MAX_SERVICES = 50;
 
 // A Provider is a "business" in the queue product: same collection and ids as before. Onboarding: `draft` (being filled
 // in; location may still be missing) → `pending` (submitted with its documents) → `approved` | `rejected` (fix, resubmit).
@@ -53,6 +63,7 @@ export const Provider = make(
     clinicPhotoUrls: [String],
     hours: { type: [openingHours], default: undefined },
     avgServiceMinutes: { type: Number, default: 15 },
+    services: { type: [service], default: undefined },
     // Slots are always 10 minutes (businesses/slots.js SLOT_MINUTES); the field is kept for older clients.
     slotMinutes: { type: Number, default: 10 },
     isAcceptingTokens: { type: Boolean, default: true },

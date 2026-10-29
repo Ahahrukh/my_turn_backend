@@ -9,7 +9,7 @@ export { Role } from './role.js';
 export { RefreshSession } from './refresh-session.js';
 export { ProviderType } from './provider-type.js';
 export { Specialty } from './specialty.js';
-export { Provider, BUSINESS_STATUSES } from './provider.js';
+export { Provider, BUSINESS_STATUSES, MAX_SERVICES } from './provider.js';
 export { Staff } from './staff.js';
 export { Slot } from './slot.js';
 export { Questionnaire } from './questionnaire.js';

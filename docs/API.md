@@ -159,6 +159,7 @@ A **business** is the existing Provider record (same collection and ids; `/provi
 | `location` | object | GeoJSON point |
 | `clinicPhotoUrls` | string[] | business photos (field name kept for compatibility) |
 | `specialties` | string[] | optional specialty keys |
+| `services` | object[] | the services (labs: tests) the business offers, `[{ _id, name, durationMinutes, pricePaise, sortOrder }]`, in `sortOrder`; missing or empty when none. Customers pick one or more when booking (3.1) and the token holds their summed duration |
 | `experienceYears`, `consultationFeePaise` | number | optional (legacy clinic fields) |
 | `hours` | object[] | always 7 entries, `day` 0 = Sunday … 6. `{day, isClosed, open?, close?, breakStart?, breakEnd?, sessions?}`. The day's working **sessions** are `sessions` (`[{start,end}]`, e.g. 10:00–13:00 and 17:00–20:00) when saved, otherwise open–close split by the break. Businesses that never saved hours get the defaults: Sunday closed, other days 10:00–19:00 with a 14:00–15:00 break |
 | `slotMinutes` | number | always `10` (every slot is 10 minutes; kept for older clients) |
@@ -202,6 +203,13 @@ Returns the **owner view**: the public shape plus `status` (`draft | pending | a
 
 **PATCH `/businesses/:businessId`** — owner only (`403 OWNER_REQUIRED`): any subset of the create fields plus `isAcceptingTokens`. Works in every status except `pending` (`409 UNDER_REVIEW` "We're checking your documents. You can make changes after the review."); this is also the onboarding wizard's "save details" call. A new `type` removes uploaded documents that type does not ask for. Returns the owner view. Sending `hours` replaces all 7 days.
 
+**Services** (owner only, `403 OWNER_REQUIRED`; any status except `pending`, `409 UNDER_REVIEW`; at most 50 per business, `422 TOO_MANY_SERVICES`). Each one is `{ name (1–80), durationMinutes (5–480), pricePaise (0–1,00,00,000, integer paise) }`. Every call returns the owner view with the full `services` list:
+
+- **POST `/businesses/:businessId/services` — 201**: `{"name":"Haircut","durationMinutes":15,"pricePaise":10000}` adds one (`sortOrder` = last + 1).
+- **POST `/businesses/:businessId/services/defaults`** (no body): adds the type's **standard menu** (`ProviderType.defaultServices`, also in `GET /providers/catalog` as `types[].defaultServices`: a barber's Hair Cut 15 min ₹100, Beard Trim…, a lab's CBC, Thyroid Profile, Ultrasound…; seeded per type) — every entry whose name the business does not list yet (case-insensitive), up to the 50 limit; prices and times are typical and editable. The owner view also carries `addedServices` (how many were added; `0` when nothing was missing). The web wizard calls it once for a new business, and the editor offers it while any of it is missing.
+- **PATCH `/businesses/:businessId/services/:serviceId`**: any subset of the three fields (`404 NOT_FOUND` for an unknown service).
+- **DELETE `/businesses/:businessId/services/:serviceId`**: removes it. Booked tokens keep their snapshot of the service, so history and today's line are unchanged.
+
 **PATCH `/businesses/:businessId/availability`** — owner or staff with `queue.manage`: `{ "available": false }` → queue stats (section 3.1, with `isAvailable`, `availableNow`, `availableUntil`, `nextAvailableAt`). Switched off: no new online bookings for today (`409 NOT_AVAILABLE`), the customer card shows "Not available"; existing tokens stay, staff keep calling, adding walk-ins and managing tokens; later days stay bookable. It never switches itself back on: after the last session ends `availableNow` is `false` until the next session starts, but `isAvailable` stays as the owner left it.
 
 **GET `/businesses`** — discovery (Home, Search, business list by category):
@@ -237,7 +245,7 @@ Appointments and walk-ins can book any free slot (`slotStart`) of the 10-minute 
 
 Every slot is `{ "start": "HH:MM", "end": "HH:MM", "startAt": ISO, "endAt": ISO }` (local times plus the exact instants); slots in `sessions[].slots` add `status`.
 
-**GET `/businesses/:businessId/slots?date=YYYY-MM-DD`** (signed in; `date` defaults to today, `day` is an accepted alias):
+**GET `/businesses/:businessId/slots?date=YYYY-MM-DD[&services=id1,id2 | &minutes=N]`** (signed in; `date` defaults to today, `day` is an accepted alias). `services` (ids of the business's services, comma-separated; `422 INVALID_SERVICE` for another business's) or `minutes` (1–480) give the **booking's length**: a free grid slot the whole length does not fit from (the slots it would cover are not all free, or it would run past the session's end) is listed as `taken`, and `next`, `remaining`, `remainingToday` and `isFull` follow; the answer carries `holdMinutes` (the length used, `10` by default). Send the customer's chosen services here so the picker only offers times that work:
 
 ```json
 {"date":"2026-10-05","slotMinutes":10,"isClosed":false,"isBookable":true,"hasEnded":false,"isFull":false,"remainingToday":26,
@@ -426,7 +434,8 @@ Calling anyone (Call Next or call) first **completes** whoever is still `called`
 | `tokenCode` | `"TKN910MT"`: **show this big everywhere a token appears**. `TKN` + 3 random digits + `MT`, unique per business per service day (also on walk-ins); `null` only on tokens made before codes existed |
 | `tokenNumber`, `tokenLabel` | `7`, `"A7"`: the internal booking sequence (kept for ordering and older clients) |
 | `type` | `queue` or `appointment` |
-| `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and its 10 minutes (`"11:20"`, ISO start and end): a grid slot for appointments and walk-ins, an exact turn at any whole minute for queue joins (`"13:25"`); older tokens may have no slot |
+| `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and the time it holds (`"11:20"`, ISO start and end): 10 minutes, or the summed duration of its `services`. A grid slot for appointments and walk-ins, an exact turn at any whole minute for queue joins (`"13:25"`); older tokens may have no slot |
+| `services`, `totalDurationMinutes`, `totalPricePaise` | the services picked at booking, `[{ service, name, durationMinutes, pricePaise }]` (a snapshot: later edits of the business's services don't change it), with their sums; missing / `null` when none were picked. Show "Haircut, Facial · ₹620 · 45 mins" on token screens and business lists |
 | `status` | see above |
 | `customerName`, `customerPhone?`, `isWalkIn`, `note?` | name/mobile are snapshots taken at booking |
 | `distanceMeters`, `travelMinutes` | number \| null: road distance and minutes to reach the business from the customer's location (sent with the booking or the refresh, else the profile location); `null` without a location (walk-ins) |
@@ -461,11 +470,11 @@ Example (customer view, abbreviated):
 **POST `/businesses/:businessId/tokens` — 201**
 
 ```json
-{"type":"queue","idempotencyKey":"UUID","latitude":12.948,"longitude":77.625}
+{"type":"queue","idempotencyKey":"UUID","latitude":12.948,"longitude":77.625,"services":["<serviceId>","<serviceId>"]}
 {"type":"appointment","day":"2026-10-06","slotStart":"2026-10-06T04:30:00Z","note":"Optional, ≤500 characters","idempotencyKey":"UUID"}
 ```
 
-`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Every token holds **10 minutes** of the day (section 2.1):
+`type` defaults to `queue` (a token for today, `waiting`); `appointment` is for `day` (today … today + 2; derived from an ISO `slotStart` when `day` is left out) and starts `pending`. Optional **`services`** (ids of the business's `services`, each once, ≤20; `422 INVALID_SERVICE` "Choose services this business offers."): the token snapshots them (`services`, `totalDurationMinutes`, `totalPricePaise`) and **holds their summed duration** (at least 10 minutes) instead of one slot: a queue turn of that length (the gap search below uses it), or, for an appointment, the chosen grid slot plus the following minutes, which must all be free and end inside the session (`SLOT_TAKEN` otherwise; "take the next slot" means the first slot it fits from). The same services change the idempotent replay's inputs. Without `services` every token holds **10 minutes** of the day (section 2.1):
 
 - **Join Queue (`type: queue`) has no time picker: the server gives the token an exact turn** (spec 1.1a, not a grid slot). With now = the server clock rounded up to the whole minute, and a *gap* = the first whole minute at or after a time where 10 minutes fit inside a session without overlapping any token (a collision moves to that token's end; past a session's end it moves to the next session's start):
   - `queueWaitMinutes` (the clinic wait) = minutes from now until the gap at now; **0 when the doctor is free now**;
@@ -510,7 +519,7 @@ Two simultaneous bookings never get the same slot and never overlap: every booki
 | 409 | `TOKEN_ALREADY_ACTIVE` | You already have a token here today. (one active token per customer per business per service day) |
 | 403 | `SUBSCRIPTION_REQUIRED` | only when `REQUIRE_SUBSCRIPTION=true` |
 
-**GET `/businesses/:businessId/queue/estimate[?latitude=&longitude=]`** (signed in; `lat`/`lng` aliases; both or neither) — the exact turn Join Queue would give the caller **now**, computed exactly as joining (above, the same function), for the join page's "Your estimate" box (refresh it every 60 s). At 12:30 PM with the doctor free at 12:40, 10 min of travel: 10 + 10 + 2 → a turn at 12:52:
+**GET `/businesses/:businessId/queue/estimate[?latitude=&longitude=][&services=id1,id2]`** (signed in; `lat`/`lng` aliases; both or neither; `services` as for booking, so the turn is for their summed duration) — the exact turn Join Queue would give the caller **now**, computed exactly as joining (above, the same function), for the join page's "Your estimate" box (refresh it every 60 s; again when the services change). The answer also carries `services` (the snapshot, `[]` without any), `totalDurationMinutes`, `totalPricePaise` (`null` without services) and `holdMinutes` (the turn's length, `10` by default). At 12:30 PM with the doctor free at 12:40, 10 min of travel: 10 + 10 + 2 → a turn at 12:52:
 
 ```json
 {"queueWaitMinutes":10,"travelMinutes":10,"distanceMeters":2300,"travelSource":"google","bufferMinutes":2,
@@ -580,17 +589,17 @@ Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 P
 
 **POST `/businesses/:businessId/queue/next`** — Call Next: `{ completed: token|null, called: token|null, queue }`. Completes whoever is being served, then calls the first in line and sets `currentToken`. When the first in line is **running late with an open turn offer**, it is skipped: its turn is given to the next in line (as give turn below: the two swap slots, the offer ends with `given`, the next one is called), so the usual button does the sensible thing. When nobody is waiting but someone was being served, that customer is completed and `called` is `null`. Errors: `409 QUEUE_PAUSED`, `409 QUEUE_EMPTY` ("Nobody is waiting in the queue right now.").
 
-**POST `/tokens/:tokenId/give-turn`** — `{ "toTokenId": "<token id>" }`: "Give this turn to…". `tokenId` is the token whose turn is given away: the one being called or the first in line today (usually a customer running late); `toTokenId` is any other token in today's line (`waiting`, `confirmed`, `arrived`; walk-ins included). The two swap `slot`/`slotStart`/`slotEnd` (numbers and codes stay), any open offer of `tokenId` ends (`given`), a called `tokenId` goes back to the line (`waiting`, or `confirmed` for an appointment), then `toTokenId` is called as with `/call` (whoever else is being served is completed). The customer of `tokenId` gets booking "Your new time" ("Rawat Care Clinic gave your turn to another customer. Your new time is 12:52 PM. Token TKN910MT."); the other gets turn "It's your turn now". Returns `{ "given": token, "called": token }` (business views). Errors: `409 INVALID_STATE` ("Only the customer being called or first in line can give their turn to someone else."), `422 INVALID_TOKEN` ("Choose another customer in today's line." — not another token of this business in today's line, or the same token), `422 VALIDATION_ERROR` without `toTokenId`.
+**POST `/tokens/:tokenId/give-turn`** — `{ "toTokenId": "<token id>" }`: "Give this turn to…". `tokenId` is the token whose turn is given away: the one being called or the first in line today (usually a customer running late); `toTokenId` is any other token in today's line (`waiting`, `confirmed`, `arrived`; walk-ins included). The two swap `slot`/`slotStart` (numbers and codes stay; each keeps its own length, so `slotEnd` = the new start + its minutes; with different lengths the new times are checked against the day's other bookings and the sessions: `409 SWAP_NOT_POSSIBLE` "These two turns have different lengths and cannot be swapped right now." refuses a swap that would overlap or run past closing, and the same applies to accepting a turn offer), any open offer of `tokenId` ends (`given`), a called `tokenId` goes back to the line (`waiting`, or `confirmed` for an appointment), then `toTokenId` is called as with `/call` (whoever else is being served is completed). The customer of `tokenId` gets booking "Your new time" ("Rawat Care Clinic gave your turn to another customer. Your new time is 12:52 PM. Token TKN910MT."); the other gets turn "It's your turn now". Returns `{ "given": token, "called": token }` (business views). Errors: `409 INVALID_STATE` ("Only the customer being called or first in line can give their turn to someone else."), `422 INVALID_TOKEN` ("Choose another customer in today's line." — not another token of this business in today's line, or the same token), `422 VALIDATION_ERROR` without `toTokenId`.
 
 **POST `/businesses/:businessId/queue/pause`**: `{ "paused": true }` or `false` → queue stats.
 
 **POST `/businesses/:businessId/walk-ins` — 201** (offline booking):
 
 ```json
-{"customerName":"Ravi Kumar","mobile":"optional mobile (alias customerPhone)","slotStart":"optional HH:MM or ISO","day":"optional YYYY-MM-DD","note":"optional","idempotencyKey":"optional UUID"}
+{"customerName":"Ravi Kumar","mobile":"optional mobile (alias customerPhone)","slotStart":"optional HH:MM or ISO","day":"optional YYYY-MM-DD","services":["optional service ids"],"note":"optional","idempotencyKey":"optional UUID"}
 ```
 
-→ token (business view, `isWalkIn: true`, `tokenCode`, `slot`/`slotStart`/`slotEnd`, `recommendation`; travel fields `null`). It shares the online timeline: without `slotStart` it takes the earliest free slot; `slotStart` may be any free slot, so an offline patient can go into a gap (`409 SLOT_TAKEN` / `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` with `details.availability`, as for customers). Today by default → `waiting`, `type: queue`; another bookable `day` (today + 2) → `confirmed`, `type: appointment` (`422 INVALID_DAY`, `409 BUSINESS_CLOSED`). Allowed while paused or switched off (`isAvailable: false`).
+→ token (business view, `isWalkIn: true`, `tokenCode`, `slot`/`slotStart`/`slotEnd`, `recommendation`; travel fields `null`; with `services` the snapshot and totals, and the token holds their summed duration as in 3.1). It shares the online timeline: without `slotStart` it takes the earliest free slot; `slotStart` may be any free slot, so an offline patient can go into a gap (`409 SLOT_TAKEN` / `SLOT_UNAVAILABLE` / `NO_SLOTS_LEFT` with `details.availability`, as for customers). Today by default → `waiting`, `type: queue`; another bookable `day` (today + 2) → `confirmed`, `type: appointment` (`422 INVALID_DAY`, `409 BUSINESS_CLOSED`). Allowed while paused or switched off (`isAvailable: false`).
 
 **POST `/tokens/:tokenId/call`** (Call / Recall), **`/complete`**, **`/skip`**, **`/no-show`**, **`/confirm`**, **`/reject`** — no body; each returns the token (business view). Rules in the transition table. Calling a customer who is running late ends their open turn offer (`arrived`); skip and no-show end it too (`cancelled`). Pending appointment requests are handled with **confirm**, **reschedule** (Change time, below) and **reject**.
 
@@ -1011,3 +1020,15 @@ There is no single-admin restriction. The seed account bootstraps access; additi
 Only full administrators can grant or change admin-account roles. A custom role with `roles.manage` cannot promote itself or another user to full admin. Self-role changes are blocked. Role changes re-check the actor's current database permissions while holding a transactional lock, preventing two administrators from concurrently removing each other's access and leaving no admin. Every change is audited and notifies the affected account.
 
 For limited staff admins, create a custom role with selected permissions (e.g. `providers.review` and `reports.read`) and assign it using the existing role endpoints. Never share the bootstrap admin password among staff.
+
+## 13. Pincode lookup
+
+**GET `/geo/pincode/:pincode`** (signed in; six digits not starting with 0, else `422 VALIDATION_ERROR` "Enter a valid 6-digit pincode.") — the city and state of an Indian pincode from the India Post directory (`api.postalpincode.in`, no key), for address forms that fill City and State as soon as the pincode is typed (the user can still edit them). Answers are cached in memory for a day.
+
+```json
+{"pincode":"248001","city":"Dehradun","district":"Dehradun","state":"Uttarakhand","area":"Rajpur","offices":["Rajpur","Dehradun GPO"]}
+```
+
+`city` is the district; `area` is the first post office's name and `offices` lists them all. Errors: `404 PINCODE_NOT_FOUND` "We could not find this pincode. Please check it." (India Post has no entry), `502 GATEWAY_ERROR` "We could not look up this pincode right now. Please type your city." (India Post down or slower than 4 s).
+
+**Profile location:** `PATCH /users/me` accepts `location` (`{ "type": "Point", "coordinates": [longitude, latitude] }`), the saved position the server uses as the travel origin whenever a booking, estimate or token refresh carries no coordinates. The web app saves it once the browser's location permission is granted (asked once, in-app) and refreshes it when the device moved about 250 m or more.

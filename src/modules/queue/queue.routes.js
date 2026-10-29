@@ -37,6 +37,21 @@ const nearQuery = (schema) =>
     .transform(({ lat, lng, ...v }) => ({ ...v, latitude: v.latitude ?? lat, longitude: v.longitude ?? lng }))
     .refine((v) => (v.latitude === undefined) === (v.longitude === undefined), bothOrNeither);
 const tokenCode = z.string().trim().toUpperCase().regex(TOKEN_CODE_PATTERN, 'Use a token code like TKN910MT');
+// The services a booking is for (ids of Provider.services, unique): the token holds their summed duration.
+export const serviceIds = z
+  .array(id)
+  .max(20)
+  .refine((list) => new Set(list).size === list.length, 'Send each service once');
+// The same list in a query string: "id1,id2".
+export const serviceIdsQuery = z
+  .string()
+  .transform((v) =>
+    v
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean),
+  )
+  .pipe(serviceIds);
 businessQueueRoutes.post(
   '/:businessId/tokens',
   params('businessId'),
@@ -48,6 +63,7 @@ businessQueueRoutes.post(
         slotStart: slotStart.optional(),
         slot: time.optional(),
         note: text(500).optional(),
+        services: serviceIds.optional(),
         idempotencyKey: z.uuid(),
         ...bodyPoint,
       })
@@ -79,7 +95,7 @@ businessQueueRoutes.get('/:businessId/queue', params('businessId'), controller.q
 businessQueueRoutes.get(
   '/:businessId/queue/estimate',
   params('businessId'),
-  validate(nearQuery(z.object({})), 'query'),
+  validate(nearQuery(z.object({ services: serviceIdsQuery.optional() })), 'query'),
   controller.estimate,
 );
 businessQueueRoutes.post('/:businessId/queue/next', params('businessId'), controller.next);
@@ -107,6 +123,7 @@ businessQueueRoutes.post(
         day: day.optional(),
         slotStart: slotStart.optional(),
         note: text(500).optional(),
+        services: serviceIds.optional(),
         idempotencyKey: z.uuid().optional(),
       })
       .strict(),

@@ -27,12 +27,15 @@ import { tokenRoutes } from './modules/queue/queue.routes.js';
 import { uploadRoutes } from './modules/uploads/uploads.routes.js';
 import { createStorage } from './modules/uploads/storage.js';
 import { createTravel } from './modules/travel/travel.service.js';
+import { createGeo } from './modules/geo/geo.service.js';
+import { geoRoutes } from './modules/geo/geo.routes.js';
 export function createApp({
   gateway = createGateway(),
   ai = createAI(),
   sms = createSmsGateway(),
   storage = createStorage(),
   travel = createTravel(),
+  geo = createGeo(),
 } = {}) {
   const app = express();
   app.locals.gateway = gateway;
@@ -40,6 +43,7 @@ export function createApp({
   app.locals.sms = sms;
   app.locals.storage = storage;
   app.locals.travel = travel;
+  app.locals.geo = geo;
   app.disable('x-powered-by');
   app.set('trust proxy', env.TRUST_PROXY);
   app.use(helmet());
@@ -82,6 +86,7 @@ export function createApp({
   app.use('/api/v1/admin', adminRoutes);
   app.use('/api/v1/notifications', notificationRoutes);
   app.use('/api/v1/uploads', uploadRoutes);
+  app.use('/api/v1/geo', geoRoutes);
   app.use((_req, _res, next) => next(new ApiError(404, 'NOT_FOUND', 'Endpoint not found')));
   app.use(errorHandler);
   return app;
