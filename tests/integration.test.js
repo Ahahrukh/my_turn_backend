@@ -611,6 +611,7 @@ test('catalog lists provider types in brand order with labels and question-free 
   for (const type of res.body.data.types)
     assert.deepEqual(Object.keys(type).sort(), [
       '_id',
+      'defaultServices',
       'key',
       'label',
       'recommendation',

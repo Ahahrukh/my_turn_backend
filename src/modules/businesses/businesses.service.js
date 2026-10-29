@@ -11,6 +11,7 @@ import { availabilityNow, bookableDays, isOpenDayFor } from './hours.js';
 import { availabilityFor, forDuration, offeredSlots } from './slots.js';
 import { holdMinutesOf, todayOf } from '../queue/queue.logic.js';
 import { bookedServices, originOf } from '../queue/queue.shared.js';
+import { menuFor } from '../providers/menus.js';
 import { now as clockNow } from '../../common/time.js';
 import {
   EDITABLE_STATUSES,
@@ -206,11 +207,11 @@ export async function addService(user, businessId, input) {
  */
 export async function addDefaultServices(user, businessId) {
   const business = await ownedForServices(user, businessId);
-  const type = await ProviderType.findOne({ key: business.type }).select('defaultServices').lean();
+  const type = await ProviderType.findOne({ key: business.type }).select('key defaultServices').lean();
   const have = new Set((business.services ?? []).map((s) => s.name.trim().toLowerCase()));
   let sortOrder = (business.services ?? []).reduce((max, s) => Math.max(max, s.sortOrder ?? 0), 0);
   const room = MAX_SERVICES - (business.services?.length ?? 0);
-  const missing = (type?.defaultServices ?? [])
+  const missing = menuFor(type)
     .filter((s) => !have.has(s.name.trim().toLowerCase()))
     .slice(0, Math.max(room, 0))
     .map((s) => ({ ...s, sortOrder: ++sortOrder }));

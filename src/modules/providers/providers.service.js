@@ -12,6 +12,7 @@ import {
 import { estimateTravel } from '../travel/travel.service.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { withRequirement } from '../businesses/onboarding.service.js';
+import { menuFor } from './menus.js';
 import { ensure } from '../../common/errors.js';
 import { toObjectId } from '../../common/ids.js';
 import { escapeRegex } from '../../common/regex.js';
@@ -169,7 +170,11 @@ export const catalog = async () => ({
       .select('key label sortOrder recommendation requiredDocuments defaultServices')
       .sort({ sortOrder: 1, label: 1 })
       .lean()
-  ).map((type) => ({ ...type, requiredDocuments: withRequirement(type.requiredDocuments ?? []) })),
+  ).map((type) => ({
+    ...type,
+    requiredDocuments: withRequirement(type.requiredDocuments ?? []),
+    defaultServices: menuFor(type),
+  })),
   specialties: await Specialty.find({ active: true })
     .select('key label providerType')
     .sort({ providerType: 1, label: 1 })
