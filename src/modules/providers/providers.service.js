@@ -10,6 +10,12 @@ import {
   todayOf,
 } from '../queue/queue.logic.js';
 import { estimateTravel } from '../travel/travel.service.js';
+import {
+  activeProfessionals,
+  bookableProfessionals,
+  publicProfessional,
+  splitTimeline,
+} from '../businesses/professionals.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { withRequirement } from '../businesses/onboarding.service.js';
 import { menuFor } from './menus.js';
@@ -19,7 +25,7 @@ import { escapeRegex } from '../../common/regex.js';
 import { transaction } from '../../config/database.js';
 // The only provider shape patients see. Never add select:false fields (certificates, registration, review notes) here.
 const publicFields =
-  '_id owner type name address location clinicPhotoUrls specialties services bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isAvailable isPaused rating currentToken currentTokenDay';
+  '_id owner type name address location clinicPhotoUrls specialties services professionals bio experienceYears consultationFeePaise timezone businessCode phone hours avgServiceMinutes slotMinutes isAcceptingTokens isAvailable isPaused rating currentToken currentTokenDay';
 const publicProjection = Object.fromEntries(publicFields.split(' ').map((key) => [key, 1]));
 const geoNear = ({ longitude, latitude }, query, maxDistance) => ({
   $geoNear: {
@@ -86,7 +92,16 @@ function listQueueEstimate(business, timeline, origin) {
   };
   if (!origin || !destination || !timeline || !queueJoinableNow(business, timeline.at)) return null;
   const travel = estimateTravel(origin, destination).travelMinutes;
-  const turn = queueReach(business, timeline.day, timeline.bookings, travel, timeline.at);
+  const reach = (bookings) => queueReach(business, timeline.day, bookings, travel, timeline.at);
+  // several professionals: the soonest line (a reachable turn beats "too far", which beats nothing)
+  const lines = bookableProfessionals(business).map((p) => timeline.byProfessional.get(String(p._id))?.bookings ?? []);
+  const turn = lines.length
+    ? (lines
+        .map(reach)
+        .filter(Boolean)
+        .sort((a, b) => (b.reachableToday ? 1 : 0) - (a.reachableToday ? 1 : 0) || a.turnStart - b.turnStart)[0] ??
+      null)
+    : reach(timeline.bookings);
   return turn && { reachableToday: turn.reachableToday, ...estimateOf(turn), turnAt: turn.turnStart };
 }
 /**
@@ -109,24 +124,46 @@ export async function withLiveState(items, { queueEstimateFrom } = {}) {
         status: { $in: WAITING_STATUSES },
       },
     },
-    { $group: { _id: { business: '$business', day: '$serviceDay' }, count: { $sum: 1 } } },
+    {
+      $group: { _id: { business: '$business', day: '$serviceDay', professional: '$professional' }, count: { $sum: 1 } },
+    },
   ]);
-  const waiting = new Map(counts.map((row) => [`${row._id.business}|${row._id.day}`, row.count]));
-  const timelines = await todayTimelines(items);
-  return items.map(({ currentTokenDay, ...item }) => ({
-    ...item,
-    hours: hoursOf(item),
-    slotMinutes: SLOT_MINUTES,
-    isOpenNow: openNow(item),
-    ...availabilityNow(item),
-    currentToken: currentTokenOf({ ...item, currentTokenDay }),
-    waitingCount: waiting.get(`${item._id}|${days.get(String(item._id))}`) ?? 0,
-    doctorCode: doctorCodeOf(item),
-    availability: summaryOf(timelines.get(String(item._id)).availability),
-    ...(queueEstimateFrom !== undefined
-      ? { queueEstimate: listQueueEstimate(item, timelines.get(String(item._id)), queueEstimateFrom) }
-      : {}),
-  }));
+  const waiting = new Map();
+  for (const row of counts) {
+    const key = `${row._id.business}|${row._id.day}`;
+    waiting.set(key, (waiting.get(key) ?? 0) + row.count);
+    if (row._id.professional) waiting.set(`${key}|${row._id.professional}`, row.count);
+  }
+  const loaded = await todayTimelines(items);
+  // per-professional lines (spec 2026-11-02): availability is the union, the estimate the soonest line's
+  const timelines = new Map(
+    items.map((item) => {
+      const t = loaded.get(String(item._id));
+      return [String(item._id), { ...t, ...splitTimeline(item, t.day, t.bookings, { at: t.at }) }];
+    }),
+  );
+  return items.map(({ currentTokenDay, professionals, ...item }) => {
+    const day = days.get(String(item._id));
+    return {
+      ...item,
+      hours: hoursOf(item),
+      slotMinutes: SLOT_MINUTES,
+      isOpenNow: openNow(item),
+      ...availabilityNow(item),
+      currentToken: currentTokenOf({ ...item, currentTokenDay }),
+      waitingCount: waiting.get(`${item._id}|${day}`) ?? 0,
+      doctorCode: doctorCodeOf(item),
+      professionals: activeProfessionals({ professionals }).map((p) => ({
+        ...publicProfessional(p),
+        currentToken: p.currentTokenDay === day ? (p.currentToken ?? null) : null,
+        waitingCount: waiting.get(`${item._id}|${day}|${p._id}`) ?? 0,
+      })),
+      availability: summaryOf(timelines.get(String(item._id)).availability),
+      ...(queueEstimateFrom !== undefined
+        ? { queueEstimate: listQueueEstimate(item, timelines.get(String(item._id)), queueEstimateFrom) }
+        : {}),
+    };
+  });
 }
 export const activeTypeKeys = async () =>
   (await ProviderType.find({ active: true }).select('key').lean()).map((type) => type.key);

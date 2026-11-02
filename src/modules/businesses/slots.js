@@ -27,7 +27,7 @@ const bookedRange = (booking, timeZone) => {
     end = localNow(timeZone, booking.slotEnd);
   return { start: toTime(start.minutes), end: toTime(end.minutes), startAt: booking.slotStart, endAt: booking.slotEnd };
 };
-const plain = ({ status, ...slot }) => slot;
+export const plain = ({ status, ...slot }) => slot;
 const MINUTE = 60000;
 /** `ms` rounded up to a whole minute (epoch milliseconds). */
 export const ceilMinute = (ms) => Math.ceil(ms / MINUTE) * MINUTE;
@@ -190,19 +190,21 @@ export const summaryOf = (a) => ({
 });
 
 // ---------- Database reads ----------
-const holdsSlot = { status: { $nin: FREED_STATUSES }, slotStart: { $type: 'date' } };
+export const holdsSlot = { status: { $nin: FREED_STATUSES }, slotStart: { $type: 'date' } };
 /**
  * The day's slot-holding tokens of one business as `{ slotStart, slotEnd }` (`exceptId` leaves one token out, for
  * rescheduling it). Inside a booking transaction pass its `session`, so the choice is made on the transaction's snapshot.
  */
-export function bookingsFor(businessId, date, { session, exceptId } = {}) {
+export function bookingsFor(businessId, date, { session, exceptId, professional } = {}) {
   return Token.find({
     business: businessId,
     serviceDay: date,
     ...holdsSlot,
     ...(exceptId ? { _id: { $ne: exceptId } } : {}),
+    // one professional's line (businesses with professionals); without it the whole business
+    ...(professional ? { professional } : {}),
   })
-    .select('slotStart slotEnd')
+    .select('professional slotStart slotEnd')
     .session(session || null)
     .lean();
 }
@@ -227,7 +229,7 @@ export async function todayTimelines(businesses) {
     serviceDay: { $in: [...new Set(days.values())] },
     ...holdsSlot,
   })
-    .select('business serviceDay slotStart slotEnd')
+    .select('business serviceDay professional slotStart slotEnd')
     .lean();
   return new Map(
     businesses.map((b) => {

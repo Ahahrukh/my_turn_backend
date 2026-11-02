@@ -1,6 +1,6 @@
 import { Router } from 'express';
 import { z } from 'zod';
-import { validate, text, url, address, location } from '../../common/http.js';
+import { validate, text, url, address, location, id, params } from '../../common/http.js';
 import { authenticate } from '../../middleware/auth.js';
 import { SEXES } from '../../models/index.js';
 import * as controller from './users.controller.js';
@@ -54,3 +54,14 @@ userRoutes.patch(
   controller.updateMe,
 );
 userRoutes.get('/me/booking-eligibility', controller.eligibility);
+// Favourite doctors / barbers (spec 2026-11-02): starred and shown first when booking at that business.
+userRoutes.put(
+  '/me/favourites/professionals',
+  validate(z.object({ businessId: id, professionalId: id }).strict()),
+  controller.addFavourite,
+);
+userRoutes.delete(
+  '/me/favourites/professionals/:businessId/:professionalId',
+  params('businessId', 'professionalId'),
+  controller.removeFavourite,
+);

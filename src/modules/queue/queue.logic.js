@@ -63,13 +63,24 @@ const slotTime = (token) => (token.slotStart ? new Date(token.slotStart).getTime
 const bySlot = (a, b) => slotTime(a) - slotTime(b) || a.tokenNumber - b.tokenNumber;
 /**
  * Splits a day's live tokens into the one being served (`called`, at most one) and the line in call order
- * (arrived, waiting and confirmed, by time slot). Call Next takes `line[0]`.
+ * (arrived, waiting and confirmed, by time slot). Call Next takes `line[0]`. With `professional` (an id, or null for
+ * tokens without one) only that professional's line is considered: a business with several doctors or barbers has
+ * one line each (spec 2026-11-02).
  */
-export function queueOrder(tokens) {
-  const called = tokens.filter((t) => t.status === 'called').sort(bySlot);
-  const line = tokens.filter((t) => WAITING_STATUSES.includes(t.status)).sort(bySlot);
+export function queueOrder(tokens, professional) {
+  const mine =
+    professional === undefined
+      ? tokens
+      : tokens.filter((t) => String(t.professional ?? '') === String(professional ?? ''));
+  const called = mine.filter((t) => t.status === 'called').sort(bySlot);
+  const line = mine.filter((t) => WAITING_STATUSES.includes(t.status)).sort(bySlot);
   return { serving: called.at(-1) ?? null, line };
 }
+/** The line a token is in: its professional's, or the business's single line. */
+export const lineOf = (tokens, token) => queueOrder(tokens, token.professional ?? null);
+/** The distinct lines of a day's tokens (professional ids, or null), for per-line sweeps such as the turn alerts. */
+export const linesOf = (tokens) =>
+  [...new Set(tokens.map((t) => String(t.professional ?? '')))].map((id) => id || null);
 /** Minutes from now until `slotStart` (never negative). */
 export const minutesUntil = (slotStart, at = clockNow()) =>
   Math.max(Math.ceil((new Date(slotStart).getTime() - at.getTime()) / 60000), 0);

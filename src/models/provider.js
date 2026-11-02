@@ -38,8 +38,25 @@ const service = new Schema({
   sortOrder: { type: Number, default: 0 },
 });
 
+// A doctor, barber or staff member of the business (spec 2026-11-02). Each active one has their own line: tokens
+// name a `professional`, overlap and "now serving" are per professional. `isActive: false` retires one (kept for
+// history); `isAvailable` is their own Available / Not available switch. `currentToken*` mirror the Provider's but
+// per professional.
+const professional = new Schema({
+  name: { type: String, required: true },
+  role: String,
+  photoUrl: String,
+  isActive: { type: Boolean, default: true },
+  isAvailable: { type: Boolean, default: true },
+  sortOrder: { type: Number, default: 0 },
+  currentToken: Number,
+  currentTokenDay: String,
+  currentTokenId: ref('Token'),
+});
+
 export const BUSINESS_STATUSES = ['draft', 'pending', 'approved', 'rejected', 'suspended'];
 export const MAX_SERVICES = 50;
+export const MAX_PROFESSIONALS = 20;
 
 // A Provider is a "business" in the queue product: same collection and ids as before. Onboarding: `draft` (being filled
 // in; location may still be missing) → `pending` (submitted with its documents) → `approved` | `rejected` (fix, resubmit).
@@ -64,6 +81,7 @@ export const Provider = make(
     hours: { type: [openingHours], default: undefined },
     avgServiceMinutes: { type: Number, default: 15 },
     services: { type: [service], default: undefined },
+    professionals: { type: [professional], default: undefined },
     // Slots are always 10 minutes (businesses/slots.js SLOT_MINUTES); the field is kept for older clients.
     slotMinutes: { type: Number, default: 10 },
     isAcceptingTokens: { type: Boolean, default: true },

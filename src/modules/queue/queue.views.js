@@ -5,7 +5,8 @@ import { ensure } from '../../common/errors.js';
 import { localNow, now as clockNow } from '../../common/time.js';
 import { findPublicProviders } from '../providers/providers.service.js';
 import { availabilityNow, openNow } from '../businesses/hours.js';
-import { timelineFor } from '../businesses/slots.js';
+import { activeProfessionals, dayTimelines, publicProfessional, timelineOf } from '../businesses/professionals.js';
+import { sameId } from '../../common/ids.js';
 import {
   ACTIVE_STATUSES,
   LIVE_STATUSES,
@@ -13,6 +14,7 @@ import {
   currentTokenOf,
   lateRefusal,
   leaveByOf,
+  lineOf,
   newJoinerWait,
   positionOf,
   queueOrder,
@@ -28,14 +30,43 @@ import { liveTokens } from './queue.shared.js';
  */
 export async function queueStats(business, session) {
   const day = todayOf(business);
-  const [tokens, issuedToday, { bookings, availability }] = await Promise.all([
+  const [tokens, issuedToday, timelines] = await Promise.all([
     liveTokens(business._id, day, session),
     Token.countDocuments({ business: business._id, serviceDay: day }).session(session || null),
-    timelineFor(business, day, { session }),
+    dayTimelines(business, day, { session }),
   ]);
+  const { availability } = timelines;
   const order = queueOrder(tokens);
   const nextSlot = availability.next[0] ?? null;
-  const clinicWait = clinicWaitOf(business, day, bookings);
+  const nowServingOf = (serving) =>
+    serving
+      ? {
+          tokenNumber: serving.tokenNumber,
+          tokenLabel: tokenLabel(serving.tokenNumber),
+          tokenCode: serving.tokenCode ?? null,
+          slotStart: serving.slotStart ?? null,
+          slotEnd: serving.slotEnd ?? null,
+        }
+      : null;
+  // one line per professional (spec 2026-11-02): each one's waiting, serving, wait and slots
+  const professionals = activeProfessionals(business).map((professional) => {
+    const own = queueOrder(tokens, professional._id);
+    const timeline = timelineOf(timelines, professional);
+    return {
+      ...publicProfessional(professional),
+      currentToken: professional.currentTokenDay === day ? (professional.currentToken ?? null) : null,
+      waitingCount: own.line.length,
+      arrivedCount: own.line.filter((t) => t.status === 'arrived').length,
+      nowServing: nowServingOf(own.serving),
+      estimatedWaitMinutes: clinicWaitOf(business, day, timeline.bookings) ?? newJoinerWait(own, business),
+      nextSlot: timeline.availability.next[0] ?? null,
+      remainingToday: timeline.availability.remainingToday,
+    };
+  });
+  // the business-wide clinic wait is the soonest line's
+  const clinicWait = professionals.length
+    ? Math.min(...professionals.filter((p) => p.isAvailable).map((p) => p.estimatedWaitMinutes), Infinity)
+    : clinicWaitOf(business, day, timelines.bookings);
   return {
     businessId: String(business._id),
     day,
@@ -49,21 +80,15 @@ export async function queueStats(business, session) {
     waitingCount: order.line.length,
     arrivedCount: order.line.filter((t) => t.status === 'arrived').length,
     issuedToday,
-    nowServing: order.serving
-      ? {
-          tokenNumber: order.serving.tokenNumber,
-          tokenLabel: tokenLabel(order.serving.tokenNumber),
-          tokenCode: order.serving.tokenCode ?? null,
-          slotStart: order.serving.slotStart ?? null,
-          slotEnd: order.serving.slotEnd ?? null,
-        }
-      : null,
+    nowServing: nowServingOf(order.serving),
+    professionals,
     // An appointment or walk-in booked now gets `nextSlot`; someone joining the queue now waits `estimatedWaitMinutes`
     // for the doctor to be free (plus their travel and the buffer: GET …/queue/estimate).
     lastBooked: availability.lastBooked,
     nextSlot,
     remainingToday: availability.remainingToday,
-    estimatedWaitMinutes: clinicWait ?? newJoinerWait(order, business),
+    estimatedWaitMinutes:
+      Number.isFinite(clinicWait) && clinicWait != null ? clinicWait : newJoinerWait(order, business),
     updatedAt: new Date(),
   };
 }
@@ -135,12 +160,22 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
   const businesses = new Map(
     (await findPublicProviders([...new Set(tokens.map((t) => String(t.business)))])).map((b) => [String(b._id), b]),
   );
+  // one order per line (business, professional): a token's position is among the people with the same professional
   const orders = new Map();
+  const dayTokens = new Map();
   for (const token of tokens) {
     const business = businesses.get(String(token.business));
-    const key = String(token.business);
-    if (business && LIVE_STATUSES.includes(token.status) && token.serviceDay === todayOf(business) && !orders.has(key))
-      orders.set(key, queueOrder(await liveTokens(token.business, token.serviceDay, session)));
+    const key = `${token.business}|${token.professional ?? ''}`;
+    if (
+      business &&
+      LIVE_STATUSES.includes(token.status) &&
+      token.serviceDay === todayOf(business) &&
+      !orders.has(key)
+    ) {
+      if (!dayTokens.has(String(token.business)))
+        dayTokens.set(String(token.business), await liveTokens(token.business, token.serviceDay, session));
+      orders.set(key, lineOf(dayTokens.get(String(token.business)), token));
+    }
   }
   const customers = forBusiness
     ? new Map(
@@ -156,7 +191,7 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
   return tokens.map((token) => {
     const business = businesses.get(String(token.business)) ?? null;
     const today = business ? todayOf(business) : localNow().day;
-    const order = orders.get(String(token.business));
+    const order = orders.get(`${token.business}|${token.professional ?? ''}`);
     const position = order && token.serviceDay === today ? positionOf(token, order, business) : null;
     const lateOffer = offers.late.get(String(token._id));
     const incoming = offers.incoming.get(String(token._id));
@@ -176,7 +211,9 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
       lateMoves: token.lateMoves ?? 0,
       businessDetails: business,
       live: position && {
-        currentToken: business.currentToken,
+        currentToken: token.professional
+          ? (business.professionals?.find((p) => sameId(p._id, token.professional))?.currentToken ?? null)
+          : business.currentToken,
         isPaused: Boolean(business.isPaused),
         slotStart: token.slotStart ?? null,
         slotEnd: token.slotEnd ?? null,

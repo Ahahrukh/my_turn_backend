@@ -126,6 +126,8 @@ test('the spec example at 1:21 PM: 0.5 km → 1:25 PM and 1.4 km → 1:28 PM, th
     totalDurationMinutes: null,
     totalPricePaise: null,
     holdMinutes: 10,
+    professional: null,
+    professionals: 0,
   });
   const far = ok(await estimate(users[0], clinic, P14));
   assert.deepEqual(

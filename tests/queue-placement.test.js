@@ -222,6 +222,8 @@ test('estimate with device coordinates on an empty queue: Google travel, no clin
     totalDurationMinutes: null,
     totalPricePaise: null,
     holdMinutes: 10,
+    professional: null,
+    professionals: 0,
   });
   assert.equal(google.calls, calls + 1);
   // lat/lng aliases work as on the token routes; half a location is refused.

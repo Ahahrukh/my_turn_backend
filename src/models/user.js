@@ -31,6 +31,19 @@ export const User = make(
     weightKg: Number,
     // Ready to book: name, a contact (mobile or email), age and sex (see users.service isProfileComplete).
     location: { type: point, default: undefined },
+    // Favourite doctors / barbers: `{ business, professional }` pairs, shown first and starred when booking.
+    favouriteProfessionals: {
+      type: [
+        new Schema(
+          {
+            business: ref('Provider', { required: true }),
+            professional: { type: Schema.Types.ObjectId, required: true },
+          },
+          { _id: false },
+        ),
+      ],
+      default: undefined,
+    },
     profileCompleted: { type: Boolean, default: false },
     referralCode: { type: String, unique: true },
     referredBy: ref('User'),

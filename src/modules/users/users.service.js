@@ -1,8 +1,9 @@
-import { User } from '../../models/index.js';
+import { Provider, User } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { safeUser } from '../auth/auth.service.js';
 import { activePlans, activeSubscription } from '../billing/billing.service.js';
-import { ApiError } from '../../common/errors.js';
+import { ApiError, ensure } from '../../common/errors.js';
+import { professionalFor } from '../businesses/professionals.js';
 /** Ready to book: a name, a contact (mobile or email), age and sex. Address and location are optional. */
 const isProfileComplete = (user) => Boolean(user.name && (user.mobile || user.email) && user.age && user.sex);
 const EMAIL_TAKEN = (error) => {
@@ -40,6 +41,29 @@ export async function updateMe(user, { preferences, ...input }) {
     await User.updateOne({ _id: updated._id }, { $set: { profileCompleted: true } });
   }
   return safeUser(updated);
+}
+/** PUT /users/me/favourites/professionals: stars a doctor / barber of an approved business (422 INVALID_PROFESSIONAL). */
+export async function addFavourite(user, { businessId, professionalId }) {
+  const business = await Provider.findOne({ _id: businessId, status: 'approved' }).select('professionals').lean();
+  ensure(business, 404, 'BUSINESS_UNAVAILABLE', 'This business is not taking tokens');
+  professionalFor(business, professionalId);
+  return safeUser(
+    await User.findByIdAndUpdate(
+      user._id,
+      { $addToSet: { favouriteProfessionals: { business: businessId, professional: professionalId } } },
+      { returnDocument: 'after' },
+    ),
+  );
+}
+/** DELETE /users/me/favourites/professionals/:businessId/:professionalId (no error when it was not a favourite). */
+export async function removeFavourite(user, businessId, professionalId) {
+  return safeUser(
+    await User.findByIdAndUpdate(
+      user._id,
+      { $pull: { favouriteProfessionals: { business: businessId, professional: professionalId } } },
+      { returnDocument: 'after' },
+    ),
+  );
 }
 // `requireSubscription` mirrors REQUIRE_SUBSCRIPTION. Queue tokens need only sign-in (plus a membership when it is on);
 // slot appointments also need a completed profile.

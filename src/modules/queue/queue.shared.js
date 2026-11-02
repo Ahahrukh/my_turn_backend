@@ -12,6 +12,7 @@ import { nextSequence, prepareTokenCounter } from '../../common/counters.js';
 import { localNow, toMinutes, toTime, zonedDate } from '../../common/time.js';
 import { availabilityNow, bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
 import { SLOT_MINUTES, allSlots, availabilityFor, bookingsFor, fitsFrom, forDuration } from '../businesses/slots.js';
+export { dayTimelines, professionalFields };
 import { sessionsFor } from '../businesses/hours.js';
 import {
   ACTIVE_STATUSES,
@@ -19,12 +20,21 @@ import {
   displayCode,
   holdMinutesOf,
   holdOf,
+  linesOf,
   pickTokenCode,
   positionOf,
   queueOrder,
   queueReach,
   todayOf,
 } from './queue.logic.js';
+import {
+  bookableProfessionals,
+  dayTimelines,
+  hasProfessionals,
+  professionalFields,
+  sameLine,
+  timelineOf,
+} from '../businesses/professionals.js';
 
 /** Staff permission to run the queue; READ also lets receptionists with appointments.read see the lists. */
 export const MANAGE = 'queue.manage';
@@ -32,7 +42,7 @@ export const READ = { $in: ['queue.manage', 'appointments.read'] };
 
 export const liveTokens = (businessId, day, session) =>
   Token.find({ business: businessId, serviceDay: day, status: { $in: LIVE_STATUSES } })
-    .select('_id tokenNumber tokenCode status user alertSentAt slotStart slotEnd lateAt')
+    .select('_id tokenNumber tokenCode status user alertSentAt slotStart slotEnd lateAt professional professionalName')
     .session(session || null)
     .lean();
 
@@ -65,14 +75,17 @@ export async function notify(rows, session) {
   );
   return list.length;
 }
-/** After the line moves: one "almost your turn" alert per token once TURN_ALERT_AHEAD or fewer people are ahead. */
+/** After a line moves: one "almost your turn" alert per token once TURN_ALERT_AHEAD or fewer people are ahead (per line). */
 async function alertNearTurn(business, session) {
   const day = todayOf(business);
-  const order = queueOrder(await liveTokens(business._id, day, session));
-  const due = order.line.filter(
-    (token) =>
-      token.user && !token.alertSentAt && positionOf(token, order, business).peopleAhead <= env.TURN_ALERT_AHEAD,
-  );
+  const tokens = await liveTokens(business._id, day, session);
+  const due = linesOf(tokens).flatMap((line) => {
+    const order = queueOrder(tokens, line);
+    return order.line.filter(
+      (token) =>
+        token.user && !token.alertSentAt && positionOf(token, order, business).peopleAhead <= env.TURN_ALERT_AHEAD,
+    );
+  });
   if (!due.length) return;
   await Token.updateMany({ _id: { $in: due.map((t) => t._id) } }, { $set: { alertSentAt: new Date() } }, { session });
   await notify(
@@ -297,6 +310,98 @@ export const sameServices = (token, serviceIds) => {
   return stored.length === sent.length && stored.every((id, i) => id === sent[i]);
 };
 
+/** A professional who switched themselves off for the day was chosen by name. */
+const professionalUnavailable = (professional) =>
+  new ApiError(
+    409,
+    'PROFESSIONAL_UNAVAILABLE',
+    `${professional.name} is not available right now. Choose someone else or "Any available".`,
+  );
+/**
+ * Where a queue joiner goes on a business with professionals (spec 2026-11-02), from `dayTimelines`:
+ *   a named `professional`      their line (409 PROFESSIONAL_UNAVAILABLE when switched off), as placeInQueue;
+ *   null ("any available")      the professional whose earliest reachable turn is soonest (ties: fewer bookings
+ *                               that day); too far for every line → TOO_FAR_TODAY; no turn anywhere → NO_SLOTS_LEFT.
+ * Without professionals it is placeInQueue on the business line. Returns `{ turn, slot, professional }`.
+ */
+export function placeInLine(business, day, timelines, professional, travelMinutes, minutes = SLOT_MINUTES) {
+  if (!hasProfessionals(business))
+    return { ...placeInQueue(business, day, timelines, travelMinutes, minutes), professional: null };
+  if (professional) {
+    if (professional.isAvailable === false) throw professionalUnavailable(professional);
+    return {
+      ...placeInQueue(business, day, timelineOf(timelines, professional), travelMinutes, minutes),
+      professional,
+    };
+  }
+  const options = bookableProfessionals(business).map((candidate) => {
+    const timeline = timelineOf(timelines, candidate);
+    return {
+      professional: candidate,
+      bookings: timeline.bookings,
+      turn: queueReach(business, day, timeline.bookings, travelMinutes, undefined, minutes),
+    };
+  });
+  const reachable = options
+    .filter((o) => o.turn?.reachableToday)
+    .sort((a, b) => a.turn.turnStart - b.turn.turnStart || a.bookings.length - b.bookings.length);
+  if (reachable.length) {
+    const [best] = reachable;
+    const start = toTime(localNow(timezoneOf(business), best.turn.turnStart).minutes);
+    return {
+      turn: best.turn,
+      slot: { start, startAt: best.turn.turnStart, endAt: best.turn.turnEnd },
+      professional: best.professional,
+    };
+  }
+  if (options.some((o) => o.turn && !o.turn.reachableToday)) throw tooFarToday(business);
+  throw noQueueTurns(timelines.availability);
+}
+/**
+ * The grid slot an appointment or walk-in takes on a business with professionals: a named `professional`'s line
+ * (pickSlot on their availability), or for "any" the professional who has the requested slot free (fewest
+ * bookings first; SLOT_TAKEN when everyone has it booked, SLOT_UNAVAILABLE off the grid), or without a request the
+ * earliest slot across the professionals taking bookings. Returns `{ slot, professional }`; without professionals
+ * `professional` is null and the business line is used.
+ */
+export function pickSlotInLine(business, timelines, professional, requested, minutes = SLOT_MINUTES) {
+  if (!hasProfessionals(business))
+    return { slot: pickSlot(timelines.availability, requested, minutes), professional: null };
+  if (professional) {
+    if (professional.isAvailable === false) throw professionalUnavailable(professional);
+    return { slot: pickSlot(timelineOf(timelines, professional).availability, requested, minutes), professional };
+  }
+  const options = bookableProfessionals(business).map((candidate) => ({
+    professional: candidate,
+    timeline: timelineOf(timelines, candidate),
+  }));
+  if (!options.length) throw noSlotsLeft(timelines.availability);
+  const fewestFirst = (a, b) => a.timeline.bookings.length - b.timeline.bookings.length;
+  if (requested == null) {
+    const earliest = options
+      .map((o) => ({ ...o, next: forDuration(o.timeline.availability, minutes).next[0] }))
+      .filter((o) => o.next)
+      .sort((a, b) => a.next.startAt - b.next.startAt || fewestFirst(a, b))[0];
+    if (!earliest) throw noSlotsLeft(timelines.availability);
+    return { slot: pickSlot(earliest.timeline.availability, null, minutes), professional: earliest.professional };
+  }
+  const fits = options
+    .filter((o) => {
+      const slot = allSlots(o.timeline.availability).find((s) => s.startAt.getTime() === requested);
+      return slot?.status === 'free' && fitsFrom(o.timeline.availability, slot, minutes);
+    })
+    .sort(fewestFirst);
+  if (fits.length)
+    return { slot: pickSlot(fits[0].timeline.availability, requested, minutes), professional: fits[0].professional };
+  // nobody has it: the merged availability says whether it was ever a slot
+  pickSlot(timelines.availability, requested, minutes); // throws SLOT_TAKEN or SLOT_UNAVAILABLE
+  throw slotError(
+    'SLOT_TAKEN',
+    'That time slot has just been booked. Please pick another free slot.',
+    timelines.availability,
+  );
+}
+
 /** The customer's origin for travel time: the coordinates sent with the request, else the profile location. */
 export const originOf = (user, near) =>
   near?.latitude !== undefined && near?.longitude !== undefined
@@ -330,7 +435,7 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
       const isCurrent = (start) => start != null && token.slotStart?.getTime() === start;
       if (refuseSameSlot && isCurrent(requested)) throw sameSlotError();
       const slot = pickSlot(
-        await availabilityFor(business, input.day, { session, exceptId: token._id }),
+        await availabilityFor(business, input.day, { session, exceptId: token._id, professional: token.professional }),
         requested,
         holdOf(token),
       );
@@ -362,7 +467,7 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
       throw slotError(
         'SLOT_TAKEN',
         'That time slot has just been booked. Please pick another one.',
-        await availabilityFor(await approvedBusiness(found.business), input.day),
+        await availabilityFor(await approvedBusiness(found.business), input.day, { professional: found.professional }),
       );
     if (error.code === 11000) throw alreadyActive();
     throw error;
@@ -390,6 +495,12 @@ function insideSession(business, day, startMs, endMs) {
  * partial index), then `b` takes a's slot, then `a` takes b's.
  */
 export async function swapSlots(a, b, session, business) {
+  ensure(
+    sameLine(a, b),
+    409,
+    'SWAP_NOT_POSSIBLE',
+    'These two customers are with different people and cannot swap turns.',
+  );
   const minutesA = holdOf(a),
     minutesB = holdOf(b);
   const startA = new Date(a.slotStart).getTime(),
@@ -400,7 +511,7 @@ export async function swapSlots(a, b, session, business) {
       [startA, startA + minutesB * 60000],
     ];
     const [others, owner] = await Promise.all([
-      bookingsFor(a.business, a.serviceDay, { session }),
+      bookingsFor(a.business, a.serviceDay, { session, professional: a.professional }),
       business ?? Provider.findById(a.business).session(session).lean(),
     ]);
     const rest = others.filter((t) => !sameId(t._id, a._id) && !sameId(t._id, b._id));

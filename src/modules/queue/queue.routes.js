@@ -37,6 +37,8 @@ const nearQuery = (schema) =>
     .transform(({ lat, lng, ...v }) => ({ ...v, latitude: v.latitude ?? lat, longitude: v.longitude ?? lng }))
     .refine((v) => (v.latitude === undefined) === (v.longitude === undefined), bothOrNeither);
 const tokenCode = z.string().trim().toUpperCase().regex(TOKEN_CODE_PATTERN, 'Use a token code like TKN910MT');
+// The doctor / barber a booking is for (Provider.professionals._id), or "any" (= left out) for the soonest one.
+export const professionalRef = z.union([id, z.literal('any')]);
 // The services a booking is for (ids of Provider.services, unique): the token holds their summed duration.
 export const serviceIds = z
   .array(id)
@@ -64,6 +66,7 @@ businessQueueRoutes.post(
         slot: time.optional(),
         note: text(500).optional(),
         services: serviceIds.optional(),
+        professional: professionalRef.optional(),
         idempotencyKey: z.uuid(),
         ...bodyPoint,
       })
@@ -84,6 +87,7 @@ businessQueueRoutes.get(
         to: day.optional(),
         status: statusList.optional(),
         code: tokenCode.optional(),
+        professional: id.optional(),
       })
       .strict(),
     'query',
@@ -95,10 +99,19 @@ businessQueueRoutes.get('/:businessId/queue', params('businessId'), controller.q
 businessQueueRoutes.get(
   '/:businessId/queue/estimate',
   params('businessId'),
-  validate(nearQuery(z.object({ services: serviceIdsQuery.optional() })), 'query'),
+  validate(
+    nearQuery(z.object({ services: serviceIdsQuery.optional(), professional: professionalRef.optional() })),
+    'query',
+  ),
   controller.estimate,
 );
-businessQueueRoutes.post('/:businessId/queue/next', params('businessId'), controller.next);
+// Call Next: `{ professionalId }` chooses whose line on a business with several doctors or barbers (422 PROFESSIONAL_REQUIRED).
+businessQueueRoutes.post(
+  '/:businessId/queue/next',
+  params('businessId'),
+  validate(z.object({ professionalId: id.optional() }).strict().optional()),
+  controller.next,
+);
 businessQueueRoutes.post(
   '/:businessId/queue/pause',
   params('businessId'),
@@ -124,6 +137,7 @@ businessQueueRoutes.post(
         slotStart: slotStart.optional(),
         note: text(500).optional(),
         services: serviceIds.optional(),
+        professional: professionalRef.optional(),
         idempotencyKey: z.uuid().optional(),
       })
       .strict(),

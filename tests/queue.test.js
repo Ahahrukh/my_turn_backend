@@ -121,6 +121,7 @@ test('discovery: search by text and type, nearest first, by code, with hours and
     'nextAvailableAt',
     'nextSlot',
     'nowServing',
+    'professionals',
     'remainingToday',
     'slotMinutes',
     'updatedAt',

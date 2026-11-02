@@ -18,7 +18,7 @@ import {
 import { toMinutes } from '../../common/time.js';
 import { SLOT_MINUTES } from './slots.js';
 import { documentBody } from '../uploads/uploads.routes.js';
-import { businessQueueRoutes, serviceIdsQuery } from '../queue/queue.routes.js';
+import { businessQueueRoutes, professionalRef, serviceIdsQuery } from '../queue/queue.routes.js';
 import * as controller from './businesses.controller.js';
 // Seven days (0 = Sunday … 6), each closed or open. An open day is either open–close with an optional break inside the
 // hours, or a list of `sessions` (e.g. 10:00–13:00 and 17:00–20:00) in order and not overlapping; with sessions,
@@ -141,11 +141,42 @@ businessRoutes.get(
         // The booking's length, as minutes or as the services it is for (their durations add up).
         minutes: z.coerce.number().int().min(1).max(480).optional(),
         services: serviceIdsQuery.optional(),
+        // one doctor's / barber's line; left out (or "any"): the union across the professionals taking bookings
+        professional: professionalRef.optional(),
       })
       .strict(),
     'query',
   ),
   controller.slots,
+);
+// Professionals: the doctors, barbers or staff of the business, each with their own line (owner; any status except
+// under review). `role` is free text ("Cardiologist"); `isActive: false` retires one, `isAvailable` is their own switch.
+const professionalFields = { name: text(100), role: text(80).optional(), photoUrl: url.optional() };
+const professionalBody = z.object(professionalFields).strict();
+const professionalPatch = z
+  .object({
+    ...Object.fromEntries(Object.entries(professionalFields).map(([k, v]) => [k, v.optional()])),
+    isActive: z.boolean().optional(),
+    isAvailable: z.boolean().optional(),
+  })
+  .strict()
+  .refine((v) => Object.keys(v).length > 0, 'Send at least one field');
+businessRoutes.post(
+  '/:businessId/professionals',
+  params('businessId'),
+  validate(professionalBody),
+  controller.addProfessional,
+);
+businessRoutes.patch(
+  '/:businessId/professionals/:professionalId',
+  params('businessId', 'professionalId'),
+  validate(professionalPatch),
+  controller.updateProfessional,
+);
+businessRoutes.delete(
+  '/:businessId/professionals/:professionalId',
+  params('businessId', 'professionalId'),
+  controller.removeProfessional,
 );
 // Services (owner; any status except under review). Name, duration in minutes and price in paise.
 const serviceFields = {

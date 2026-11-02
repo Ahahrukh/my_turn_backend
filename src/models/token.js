@@ -42,6 +42,10 @@ export const Token = make(
   'Token',
   {
     business: ref('Provider', { required: true }),
+    // The doctor / barber / staff member the token is with (Provider.professionals._id) and their name at booking;
+    // absent on a business with one line.
+    professional: Schema.Types.ObjectId,
+    professionalName: String,
     user: ref('User'),
     createdBy: ref('User'),
     customerName: String,
@@ -95,7 +99,7 @@ export const Token = make(
       { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } },
     ],
     [
-      { business: 1, slotStart: 1 },
+      { business: 1, professional: 1, slotStart: 1 },
       { unique: true, partialFilterExpression: { active: true, slotStart: { $type: 'date' } } },
     ],
     [

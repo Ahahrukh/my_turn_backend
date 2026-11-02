@@ -12,7 +12,14 @@ import { localNow } from '../../common/time.js';
 import { requireMembership } from '../billing/billing.service.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { bookableDays, isOpenDayFor, timezoneOf } from '../businesses/hours.js';
-import { availabilityFor, timelineFor } from '../businesses/slots.js';
+import {
+  activeProfessionals,
+  dayTimelines,
+  professionalFields,
+  professionalFor,
+  publicProfessional,
+  hasProfessionals,
+} from '../businesses/professionals.js';
 import { ACTIVE_STATUSES, displayCode, estimateOf, queueOrder, todayOf } from './queue.logic.js';
 import {
   MANAGE,
@@ -28,8 +35,8 @@ import {
   lockTimeline,
   notify,
   originOf,
-  pickSlot,
-  placeInQueue,
+  pickSlotInLine,
+  placeInLine,
   requestedStart,
   sameServices,
   slotError,
@@ -79,7 +86,7 @@ async function bookSlot(business, day, { choose, specific }, counterKey, fields,
     try {
       return await transaction(async (session) => {
         await lockTimeline(business._id, session);
-        const chosen = choose(await timelineFor(business, day, { session }));
+        const chosen = choose(await dayTimelines(business, day, { session }));
         const { slot } = chosen;
         const token = await issueToken(
           business,
@@ -104,26 +111,36 @@ async function bookSlot(business, day, { choose, specific }, counterKey, fields,
         throw slotError(
           'SLOT_TAKEN',
           'That time slot has just been booked. Please pick another free slot.',
-          await availabilityFor(business, day),
+          (await dayTimelines(business, day)).availability,
         );
     }
   }
 }
 /** The requested free slot (`requested` in epoch ms) where `minutes` fit, or the earliest such slot when `requested`
- *  is null. */
-const requestedSlot = (requested, minutes) => ({
-  choose: ({ availability }) => ({ slot: pickSlot(availability, requested, minutes) }),
+ *  is null, on the named professional's line or "any" (queue.shared.pickSlotInLine). */
+const requestedSlot = (business, professional, requested, minutes) => ({
+  choose: (timelines) => {
+    const { slot, professional: chosen } = pickSlotInLine(business, timelines, professional, requested, minutes);
+    return { slot, fields: professionalFields(chosen) };
+  },
   specific: requested != null,
 });
 /** A queue joiner's exact turn of `minutes` from today's bookings and their travel time (TOO_FAR_TODAY / NO_SLOTS_LEFT
- *  when there is none, see placeInQueue); the token keeps `queueEstimate`. */
-const queueSlot = (business, day, travelMinutes, minutes) => ({
-  choose: (timeline) => {
-    const { turn, slot } = placeInQueue(business, day, timeline, travelMinutes, minutes);
-    return { slot, fields: { queueEstimate: estimateOf(turn) } };
+ *  when there is none, see placeInLine), with the named professional or the soonest one; the token keeps `queueEstimate`. */
+const queueSlot = (business, day, professional, travelMinutes, minutes) => ({
+  choose: (timelines) => {
+    const {
+      turn,
+      slot,
+      professional: chosen,
+    } = placeInLine(business, day, timelines, professional, travelMinutes, minutes);
+    return { slot, fields: { queueEstimate: estimateOf(turn), ...professionalFields(chosen) } };
   },
   specific: false,
 });
+/** Whether a stored token is with the professional a request named (an "any" request matches whoever was chosen). */
+const sameProfessional = (token, requested) =>
+  !requested || requested === 'any' || sameId(token.professional, requested);
 /** The token fields of a booking's services (queue.shared.bookedServices), without `minutes`. */
 const serviceFields = ({ services, totalDurationMinutes, totalPricePaise }) => ({
   services,
@@ -165,12 +182,14 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
     t.type === input.type &&
     (!input.day || t.serviceDay === input.day) &&
     sameSlot(t, input.slotStart) &&
-    sameServices(t, input.services);
+    sameServices(t, input.services) &&
+    sameProfessional(t, input.professional);
   const previous = await replay(user._id, input.idempotencyKey, sameRequest);
   if (previous) return view(previous);
   await requireMembership(user);
   const business = await approvedBusiness(businessId);
   const booked = bookedServices(business, input.services);
+  const professional = professionalFor(business, input.professional);
   const placement = bookingDay(business, input);
   const requested = requestedStart(business, placement.serviceDay, input.slotStart);
   const counterKey = await prepareTokenCounter(business._id, placement.serviceDay);
@@ -185,8 +204,8 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
       business,
       placement.serviceDay,
       isQueue
-        ? queueSlot(business, placement.serviceDay, trip?.travelMinutes, booked.minutes)
-        : requestedSlot(requested, booked.minutes),
+        ? queueSlot(business, placement.serviceDay, professional, trip?.travelMinutes, booked.minutes)
+        : requestedSlot(business, professional, requested, booked.minutes),
       counterKey,
       {
         status: placement.status,
@@ -257,6 +276,7 @@ export async function walkIn(actor, businessId, input) {
   if (previous) return view(previous, { forBusiness: true });
   const business = await requireProviderAccess(actor, businessId, MANAGE);
   const booked = bookedServices(business, input.services);
+  const professional = professionalFor(business, input.professional);
   const today = todayOf(business);
   const day = input.day ?? dayOfStart(business, input.slotStart) ?? today;
   ensure(
@@ -277,7 +297,7 @@ export async function walkIn(actor, businessId, input) {
   const token = await bookSlot(
     business,
     day,
-    requestedSlot(requestedStart(business, day, input.slotStart), booked.minutes),
+    requestedSlot(business, professional, requestedStart(business, day, input.slotStart), booked.minutes),
     counterKey,
     {
       status: isToday ? 'waiting' : 'confirmed',
@@ -304,18 +324,26 @@ export async function walkIn(actor, businessId, input) {
  * (Google with the straight-line fallback); without either (or when the business has no location) travel counts as 0
  * and `locationUsed` is `'none'`, with the travel fields null.
  */
-export async function queueEstimate(user, businessId, { services, ...near }, travel) {
+export async function queueEstimate(user, businessId, { services, professional: named, ...near }, travel) {
   const business = await approvedBusiness(businessId);
   ensureAcceptingTokens(business);
   const booked = bookedServices(business, services);
+  const wanted = professionalFor(business, named);
   const today = todayOf(business);
   checkBookingDay(business, 'queue', today);
   const origin = originOf(user, near);
   const trip = origin && travel ? await travel.travelFor(origin, business) : null;
   const locationUsed = !trip ? 'none' : near?.latitude !== undefined ? 'device' : 'profile';
-  const [timeline, tokens] = await Promise.all([timelineFor(business, today), liveTokens(business._id, today)]);
-  const { turn, slot } = placeInQueue(business, today, timeline, trip?.travelMinutes, booked.minutes);
-  const order = queueOrder(tokens);
+  const [timelines, tokens] = await Promise.all([dayTimelines(business, today), liveTokens(business._id, today)]);
+  const { turn, slot, professional } = placeInLine(
+    business,
+    today,
+    timelines,
+    wanted,
+    trip?.travelMinutes,
+    booked.minutes,
+  );
+  const order = hasProfessionals(business) ? queueOrder(tokens, professional._id) : queueOrder(tokens);
   const turnAt = turn.turnStart;
   return {
     queueWaitMinutes: turn.clinicWaitMinutes,
@@ -334,5 +362,8 @@ export async function queueEstimate(user, businessId, { services, ...near }, tra
     totalDurationMinutes: booked.totalDurationMinutes ?? null,
     totalPricePaise: booked.totalPricePaise ?? null,
     holdMinutes: booked.minutes,
+    // the doctor / barber the turn is with (the one named, or the soonest for "any"); null on a single-line business
+    professional: professional ? publicProfessional(professional) : null,
+    professionals: activeProfessionals(business).length,
   };
 }

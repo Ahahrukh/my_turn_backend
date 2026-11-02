@@ -13,7 +13,7 @@ import {
   clockLabel,
   displayCode,
   lateRefusal,
-  queueOrder,
+  lineOf,
   todayOf,
 } from './queue.logic.js';
 import { findToken, liveTokens, notify, queueChange, setStatus, swapSlots } from './queue.shared.js';
@@ -35,7 +35,8 @@ async function ownToken(user, tokenId) {
  */
 async function nextCandidate(business, late, declined, session) {
   const skip = new Set([String(late._id), ...declined.map(String)]);
-  const order = queueOrder(await liveTokens(business._id, late.serviceDay, session));
+  // the same professional's line only: a turn with Dr Sharma is no use to someone waiting for Dr Mehta
+  const order = lineOf(await liveTokens(business._id, late.serviceDay, session), late);
   return order.line.find((t) => t.user && t.slotStart && !skip.has(String(t._id))) ?? null;
 }
 const offerNotice = (candidate, business) => ({
@@ -64,19 +65,26 @@ export async function late(user, tokenId) {
   const token = await queueChange(found.business, async (business, session) => {
     const token = await findToken(tokenId, session);
     const today = todayOf(business);
-    const refusal = lateRefusal(token, queueOrder(await liveTokens(business._id, today, session)), today);
+    const refusal = lateRefusal(token, lineOf(await liveTokens(business._id, today, session), token), today);
     if (refusal) throw new ApiError(409, 'LATE_NOT_ALLOWED', refusal);
     const at = clockNow();
     const wasCalled = token.status === 'called';
     Object.assign(token, { lateMoves: (token.lateMoves ?? 0) + 1, lateAt: at });
     if (wasCalled) setStatus(token, token.type === 'appointment' ? 'confirmed' : 'waiting', { calledAt: undefined });
     await token.save({ session });
-    if (wasCalled)
+    if (wasCalled) {
       await Provider.updateOne(
         { _id: business._id, currentTokenId: token._id },
         { $unset: { currentToken: '', currentTokenId: '' } },
         { session },
       );
+      if (token.professional)
+        await Provider.updateOne(
+          { _id: business._id, professionals: { $elemMatch: { _id: token.professional, currentTokenId: token._id } } },
+          { $unset: { 'professionals.$.currentToken': '', 'professionals.$.currentTokenId': '' } },
+          { session },
+        );
+    }
     const candidate = await nextCandidate(business, token, [], session);
     if (!candidate) {
       await notify(

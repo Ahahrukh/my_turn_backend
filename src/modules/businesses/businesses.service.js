@@ -1,4 +1,13 @@
-import { MAX_SERVICES, Provider, ProviderType, Specialty, Staff, User } from '../../models/index.js';
+import {
+  MAX_PROFESSIONALS,
+  MAX_SERVICES,
+  Provider,
+  ProviderType,
+  Specialty,
+  Staff,
+  Token,
+  User,
+} from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
@@ -8,7 +17,8 @@ import { escapeRegex } from '../../common/regex.js';
 import { searchPublic, detail as publicDetail, withLiveState } from '../providers/providers.service.js';
 import { queueStats } from '../queue/queue.service.js';
 import { availabilityNow, bookableDays, isOpenDayFor } from './hours.js';
-import { availabilityFor, forDuration, offeredSlots } from './slots.js';
+import { offeredSlots } from './slots.js';
+import { dayTimelines, professionalFor, publicProfessional, timelineOf } from './professionals.js';
 import { holdMinutesOf, todayOf } from '../queue/queue.logic.js';
 import { bookedServices, originOf } from '../queue/queue.shared.js';
 import { menuFor } from '../providers/menus.js';
@@ -178,9 +188,9 @@ export async function update(user, businessId, input) {
   return ownerView(updated);
 }
 // ---------- Services (name, duration, price) ----------
-/** The owner's business for a services change: owner only, not while under review (409 UNDER_REVIEW). */
+/** The owner's business for a services or professionals change: owner only, not while under review (409 UNDER_REVIEW). */
 async function ownedForServices(user, businessId) {
-  const business = await Provider.findById(businessId).select('owner status type services');
+  const business = await Provider.findById(businessId).select('owner status type services professionals timezone');
   ensure(business, 404, 'NOT_FOUND', 'Business not found');
   ensure(String(business.owner) === String(user._id), 403, 'OWNER_REQUIRED', 'Only the business owner can edit it');
   if (business.status === 'pending') throw underReview(business);
@@ -244,6 +254,62 @@ export async function removeService(user, businessId, serviceId) {
   return savedView(business._id);
 }
 
+// ---------- Professionals (several doctors, barbers or staff, one line each; spec 2026-11-02) ----------
+/** POST /businesses/:id/professionals: adds one (at most MAX_PROFESSIONALS, 422 TOO_MANY_PROFESSIONALS). */
+export async function addProfessional(user, businessId, input) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    (business.professionals?.length ?? 0) < MAX_PROFESSIONALS,
+    422,
+    'TOO_MANY_PROFESSIONALS',
+    `A business can list up to ${MAX_PROFESSIONALS} people.`,
+  );
+  const sortOrder = (business.professionals ?? []).reduce((max, p) => Math.max(max, p.sortOrder ?? 0), 0) + 1;
+  await Provider.updateOne({ _id: business._id }, { $push: { professionals: { ...input, sortOrder } } });
+  return savedView(business._id);
+}
+/** PATCH /businesses/:id/professionals/:professionalId: name, role, photo, retire (`isActive`) or their Available switch. */
+export async function updateProfessional(user, businessId, professionalId, input) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    business.professionals?.some((p) => String(p._id) === professionalId),
+    404,
+    'NOT_FOUND',
+    'Person not found',
+  );
+  const set = Object.fromEntries(Object.entries(input).map(([key, value]) => [`professionals.$.${key}`, value]));
+  await Provider.updateOne({ _id: business._id, 'professionals._id': professionalId }, { $set: set });
+  return savedView(business._id);
+}
+/**
+ * DELETE /businesses/:id/professionals/:professionalId. Refused (409 PROFESSIONAL_BUSY) while they have active tokens
+ * from today on: retire them with `isActive: false` instead, so today's line keeps its person. Past tokens keep the
+ * name they snapshotted.
+ */
+export async function removeProfessional(user, businessId, professionalId) {
+  const business = await ownedForServices(user, businessId);
+  ensure(
+    business.professionals?.some((p) => String(p._id) === professionalId),
+    404,
+    'NOT_FOUND',
+    'Person not found',
+  );
+  const busy = await Token.exists({
+    business: business._id,
+    professional: professionalId,
+    active: true,
+    serviceDay: { $gte: todayOf(business) },
+  });
+  ensure(
+    !busy,
+    409,
+    'PROFESSIONAL_BUSY',
+    'This person still has customers booked. Mark them as not active instead, or wait until their bookings are done.',
+  );
+  await Provider.updateOne({ _id: business._id }, { $pull: { professionals: { _id: professionalId } } });
+  return savedView(business._id);
+}
+
 /**
  * GET /businesses: discovery. Each item's `queueEstimate` (the Join Queue wait with straight-line travel) is from the
  * sent coordinates, else the caller's profile location (queue.shared.originOf).
@@ -299,7 +365,7 @@ export async function byCode(code, near) {
  * (today needs availableNow; later days an open, bookable day), with a free slot left. `days` keeps the older shape:
  * every bookable day (or just `date` when given) with its free start times ("HH:MM").
  */
-export async function slots(businessId, { date, day, minutes, services } = {}) {
+export async function slots(businessId, { date, day, minutes, services, professional: named } = {}) {
   const business = await Provider.findOne({ _id: businessId, status: 'approved' }).lean();
   ensure(business, 404, 'NOT_FOUND', 'Business not found');
   // The booking's length: the sent services' sum, else `minutes`, else one slot. Longer bookings hide the slots they
@@ -307,11 +373,15 @@ export async function slots(businessId, { date, day, minutes, services } = {}) {
   const hold = services?.length
     ? bookedServices(business, services).minutes
     : holdMinutesOf(minutes ? [{ durationMinutes: minutes }] : []);
+  // One professional's line, or the union across the professionals taking bookings (professionals.dayTimelines).
+  const professional = professionalFor(business, named);
+  const pick = (timelines) =>
+    professional ? timelineOf(timelines, professional).availability : timelines.availability;
   const today = todayOf(business);
   const chosen = date ?? day ?? today;
   const list = date || day ? [chosen] : bookableDays(business);
-  const all = (await Promise.all(list.map((d) => availabilityFor(business, d)))).map((a) => forDuration(a, hold));
-  const availability = all[list.indexOf(chosen)] ?? forDuration(await availabilityFor(business, chosen), hold);
+  const all = (await Promise.all(list.map((d) => dayTimelines(business, d, { minutes: hold })))).map(pick);
+  const availability = all[list.indexOf(chosen)] ?? pick(await dayTimelines(business, chosen, { minutes: hold }));
   const now = availabilityNow(business);
   const canBook =
     business.isAcceptingTokens !== false &&
@@ -323,6 +393,7 @@ export async function slots(businessId, { date, day, minutes, services } = {}) {
     ...availability,
     ...now,
     holdMinutes: hold,
+    professional: professional ? publicProfessional(professional) : null,
     canBook,
     days: list.map((d, i) => ({
       day: d,

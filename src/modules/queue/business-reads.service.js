@@ -11,7 +11,7 @@ import { READ } from './queue.shared.js';
 import { queueStats, views } from './queue.views.js';
 
 /** GET /businesses/:id/tokens: one day (default today), a `from`–`to` range, or a token code across every day. */
-export async function listForBusiness(user, businessId, { day, from, to, status, code, page, limit }) {
+export async function listForBusiness(user, businessId, { day, from, to, status, code, professional, page, limit }) {
   const business = await requireProviderAccess(user, businessId, READ);
   const today = todayOf(business);
   // A token code search looks across every day unless a day or range is given.
@@ -22,6 +22,7 @@ export async function listForBusiness(user, businessId, { day, from, to, status,
     ...(dayFilter ? { serviceDay: dayFilter } : {}),
     ...(status?.length ? { status: { $in: status } } : {}),
     ...(code ? { tokenCode: code } : {}),
+    ...(professional ? { professional } : {}),
   };
   const [items, total] = await Promise.all([
     Token.find(filter)

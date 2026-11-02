@@ -8,7 +8,8 @@ import { sameId } from '../../common/ids.js';
 import { now as clockNow } from '../../common/time.js';
 import { requireProviderAccess } from '../providers/providers.service.js';
 import { bookableDays, isOpenDayFor } from '../businesses/hours.js';
-import { WAITING_STATUSES, clockLabel, displayCode, queueOrder, todayOf } from './queue.logic.js';
+import { WAITING_STATUSES, clockLabel, displayCode, lineOf, queueOrder, todayOf } from './queue.logic.js';
+import { hasProfessionals, professionalFor, sameLine } from '../businesses/professionals.js';
 import {
   MANAGE,
   endOpenOffer,
@@ -97,18 +98,28 @@ async function callToken(business, token, session) {
   const now = new Date();
   const recalled = token.status === 'skipped';
   await endOpenOffer(token._id, 'arrived', session);
+  // one customer in service per line: the previously called of the same professional (or of the single line)
   await Token.updateMany(
-    { business: business._id, serviceDay: token.serviceDay, status: 'called', _id: { $ne: token._id } },
+    {
+      business: business._id,
+      serviceDay: token.serviceDay,
+      status: 'called',
+      _id: { $ne: token._id },
+      ...(token.professional ? { professional: token.professional } : {}),
+    },
     { $set: { status: 'completed', active: false, completedAt: now } },
     { session },
   );
   setStatus(token, 'called', { calledAt: now });
   await token.save({ session });
-  await Provider.updateOne(
-    { _id: business._id },
-    { $set: { currentToken: token.tokenNumber, currentTokenDay: token.serviceDay, currentTokenId: token._id } },
-    { session },
-  );
+  const current = { currentToken: token.tokenNumber, currentTokenDay: token.serviceDay, currentTokenId: token._id };
+  await Provider.updateOne({ _id: business._id }, { $set: current }, { session });
+  if (token.professional)
+    await Provider.updateOne(
+      { _id: business._id, 'professionals._id': token.professional },
+      { $set: Object.fromEntries(Object.entries(current).map(([k, v]) => [`professionals.$.${k}`, v])) },
+      { session },
+    );
   await notify(
     [
       {
@@ -160,12 +171,18 @@ async function giveTurnIn(business, from, to, session) {
  * Call Next: completes whoever is being served, then calls the first in line (by time slot). When the first in line is
  * running late with an open turn offer, their turn goes to the next in line instead (giveTurnIn: swap + call).
  */
-export async function next(user, businessId) {
+export async function next(user, businessId, { professionalId } = {}) {
   const result = await queueChange(businessId, async (business, session) => {
     await requireProviderAccess(user, businessId, MANAGE, session);
     ensure(!business.isPaused, 409, 'QUEUE_PAUSED', 'Resume the queue before calling the next customer.');
     const day = todayOf(business);
-    const order = queueOrder(await liveTokens(business._id, day, session));
+    // a business with several doctors or barbers calls the next customer of one of them
+    let line;
+    if (hasProfessionals(business)) {
+      ensure(professionalId, 422, 'PROFESSIONAL_REQUIRED', 'Choose whose next customer to call.');
+      line = professionalFor(business, professionalId)._id;
+    }
+    const order = queueOrder(await liveTokens(business._id, day, session), line);
     const first = order.line[0];
     if (!first) {
       ensure(order.serving, 409, 'QUEUE_EMPTY', 'Nobody is waiting in the queue right now.');
@@ -224,7 +241,7 @@ export async function giveTurn(user, tokenId, { toTokenId }) {
     await requireProviderAccess(user, business._id, MANAGE, session);
     const from = await findToken(tokenId, session);
     const today = todayOf(business);
-    const first = queueOrder(await liveTokens(business._id, today, session)).line[0];
+    const first = lineOf(await liveTokens(business._id, today, session), from).line[0];
     const turnNow = from.status === 'called' || (first && sameId(first._id, from._id));
     if (from.serviceDay !== today || !turnNow || !from.slotStart)
       throw invalidState('Only the customer being called or first in line can give their turn to someone else.');
@@ -234,7 +251,8 @@ export async function giveTurn(user, tokenId, { toTokenId }) {
       !sameId(to.business, business._id) ||
       to.serviceDay !== today ||
       !WAITING_STATUSES.includes(to.status) ||
-      !to.slotStart
+      !to.slotStart ||
+      !sameLine(from, to)
     )
       throw new ApiError(422, 'INVALID_TOKEN', "Choose another customer in today's line.");
     await giveTurnIn(business, from, to, session);

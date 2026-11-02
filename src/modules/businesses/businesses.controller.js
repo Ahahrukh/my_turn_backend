@@ -32,3 +32,13 @@ export const updateService = handle((req) =>
 export const removeService = handle((req) =>
   service.removeService(req.user, req.params.businessId, req.params.serviceId),
 );
+export const addProfessional = handle(
+  (req) => service.addProfessional(req.user, req.params.businessId, req.input.body),
+  201,
+);
+export const updateProfessional = handle((req) =>
+  service.updateProfessional(req.user, req.params.businessId, req.params.professionalId, req.input.body),
+);
+export const removeProfessional = handle((req) =>
+  service.removeProfessional(req.user, req.params.businessId, req.params.professionalId),
+);

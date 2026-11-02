@@ -9,7 +9,7 @@ export const queue = handle((req) => service.liveQueue(req.params.businessId));
 export const estimate = handle((req) =>
   service.queueEstimate(req.user, req.params.businessId, req.input.query, req.app.locals.travel),
 );
-export const next = handle((req) => service.next(req.user, req.params.businessId));
+export const next = handle((req) => service.next(req.user, req.params.businessId, req.input.body ?? {}));
 export const pause = handle((req) => service.pause(req.user, req.params.businessId, req.input.body));
 export const availability = handle((req) => service.setAvailability(req.user, req.params.businessId, req.input.body));
 export const broadcast = handle((req) => service.broadcast(req.user, req.params.businessId, req.input.body));
