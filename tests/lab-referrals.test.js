@@ -98,6 +98,7 @@ test('the recommended lab comes first, marked "referred by", in lists and on its
   assert.equal(labs.items[0].name, 'Zeta Diagnostics');
   assert.equal(labs.items[0].referredBy.doctorName, referral.doctorName);
   assert.deepEqual(labs.items[0].referredBy.tests, ['Thyroid Profile', 'CBC']);
+  assert.equal(labs.items[1]._id, labA._id); // the nearer lab, normally first, now second
   assert.equal(labs.items[1].referredBy, undefined);
   const all = ok(await get('/businesses', patient));
   assert.equal(all.items[0].name, 'Zeta Diagnostics');

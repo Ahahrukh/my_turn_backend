@@ -38,6 +38,7 @@ export async function start(env = {}, adapters = {}) {
     NODE_ENV: 'test',
     JWT_SECRET: 'test-queue-secret-with-at-least-32-characters',
     LOG_LEVEL: 'silent',
+    API_RATE_LIMIT_PER_MINUTE: '100000', // every suite calls from 127.0.0.1; the sign-in limiters still apply
     ...env,
   });
   const repl = await MongoMemoryReplSet.create({ replSet: { count: 1, storageEngine: 'wiredTiger' } });

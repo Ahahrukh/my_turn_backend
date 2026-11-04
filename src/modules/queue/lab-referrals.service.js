@@ -35,14 +35,16 @@ const referredByOf = (referral) => ({
 });
 
 /**
- * POST /tokens/:id/refer-lab { labId, tests?, note? } (the clinic: owner or staff with queue.manage) on a visit
- * (`arrived` / `called` / `completed`, 409 INVALID_STATE otherwise) of a customer with an account (422 NO_ACCOUNT).
+ * POST /tokens/:id/refer-lab { labId, tests?, note? } (the clinic: owner or staff with queue.manage; a business that
+ * is not a clinic is 422 NOT_A_CLINIC) on a visit (`arrived` / `called` / `completed`, 409 INVALID_STATE otherwise) of
+ * a customer with an account (422 NO_ACCOUNT).
  * The lab must be an approved lab on My Turn (422 INVALID_LAB). An earlier open referral from the same visit is
  * replaced. The patient gets a `lab_referral` notification that opens the lab.
  */
 export async function referToLab(user, tokenId, { labId, tests = [], note }) {
   const token = await findToken(tokenId);
   const clinic = await requireProviderAccess(user, token.business, MANAGE);
+  ensure(clinic.type === 'doctor', 422, 'NOT_A_CLINIC', 'Only clinics can refer customers to a lab.');
   ensure(
     VISIT_STATUSES.includes(token.status),
     409,

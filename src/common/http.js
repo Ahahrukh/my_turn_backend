@@ -124,11 +124,13 @@ export const newPassword = rule(MESSAGES.passwordShort, (v) =>
 );
 export const otpCode = z.string({ error: MESSAGES.code }).regex(/^\d{6}$/, MESSAGES.code);
 export const flag = z.enum(['true', 'false']).transform((v) => v === 'true');
+// A request without a JSON body (curl, Postman, an older app build) is validated as `{}`: body-less actions work and
+// a body that is required is told which field is missing instead of "expected object".
 export const validate =
   (schema, source = 'body') =>
   (req, _res, next) => {
     req.input ??= {};
-    req.input[source] = schema.parse(req[source]);
+    req.input[source] = schema.parse(req[source] ?? (source === 'body' ? {} : undefined));
     next();
   };
 export const params = (...keys) => validate(z.object(Object.fromEntries(keys.map((key) => [key, id]))), 'params');

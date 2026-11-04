@@ -49,6 +49,9 @@ const schema = z.object({
   ),
   // "It's almost your turn" fires once per token when this many people (or fewer) are ahead.
   TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(2),
+  // Requests per minute one IP may make to /api (every route together; sign-in routes have tighter limits of their
+  // own). Raise it when many devices share one address (a clinic's Wi-Fi, a carrier NAT).
+  API_RATE_LIMIT_PER_MINUTE: z.coerce.number().int().min(10).max(1000000).default(200),
   // Mobile OTP login. `console` logs codes to the server log (never in production); `msg91` sends real SMS.
   SMS_PROVIDER: z.enum(['console', 'response', 'msg91']).default('console'),
   MSG91_AUTH_KEY: z.string().default(''),

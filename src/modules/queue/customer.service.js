@@ -168,20 +168,22 @@ export async function cancel(user, tokenId, { reason } = {}) {
     await candidateLeft(business, token, session);
     await releaseFollowUp(token, session); // a cancelled follow-up visit frees the follow-up again
     await releaseLabReferral(token, session); // a cancelled referred booking opens the lab referral again
-    await notify(
-      [
-        {
-          user: business.owner,
-          type: 'queue',
-          title: 'Token cancelled',
-          message: wasCalled
-            ? `${token.customerName || 'A customer'} cancelled token ${displayCode(token)} while being called. Call the next customer.`
-            : `${token.customerName || 'A customer'} cancelled token ${displayCode(token)}.`,
-          resourceId: token._id,
-        },
-      ],
-      session,
-    );
+    // a token from an earlier day that was never served (isExpired) is only being tidied: nothing to act on
+    if (token.serviceDay >= todayOf(business))
+      await notify(
+        [
+          {
+            user: business.owner,
+            type: 'queue',
+            title: 'Token cancelled',
+            message: wasCalled
+              ? `${token.customerName || 'A customer'} cancelled token ${displayCode(token)} while being called. Call the next customer.`
+              : `${token.customerName || 'A customer'} cancelled token ${displayCode(token)}.`,
+            resourceId: token._id,
+          },
+        ],
+        session,
+      );
     return token;
   });
   return view(token);

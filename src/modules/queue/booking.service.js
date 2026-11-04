@@ -158,8 +158,9 @@ const serviceFields = ({ services, totalDurationMinutes, totalPricePaise }) => (
 function bookingDay(business, input) {
   ensureAcceptingTokens(business);
   if (input.type === 'queue') {
+    // a `day` sent with Join Queue must be today: the token is never silently booked for another day than asked
     const today = todayOf(business);
-    checkBookingDay(business, 'queue', today);
+    checkBookingDay(business, 'queue', input.day ?? today);
     return { serviceDay: today, status: 'waiting' };
   }
   const day = input.day ?? dayOfStart(business, input.slotStart);

@@ -72,7 +72,7 @@ export function createApp({
   );
   // Signatures must use the unmodified body, before express.json runs.
   app.post('/api/v1/billing/webhook', express.raw({ type: 'application/json', limit: '256kb' }), webhook);
-  app.use('/api', limiter({ windowMs: 60000, limit: 200 }));
+  app.use('/api', limiter({ windowMs: 60000, limit: env.API_RATE_LIMIT_PER_MINUTE }));
   app.use(express.json({ limit: '64kb' }));
   app.use('/api/v1/auth', authRoutes);
   app.use('/api/v1/users', userRoutes);
