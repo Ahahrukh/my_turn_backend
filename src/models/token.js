@@ -38,6 +38,35 @@ const bookedService = new Schema(
   { _id: false },
 );
 
+// A lab report file (reports.service): where it is in storage, the file, when it was uploaded / sent on WhatsApp.
+const report = new Schema(
+  {
+    key: { type: String, required: true },
+    fileName: String,
+    contentType: String,
+    sizeBytes: Number,
+    uploadedAt: Date,
+    readyAt: Date,
+    sentAt: Date,
+    sentCount: { type: Number, default: 0 },
+  },
+  { _id: false },
+);
+// The referring doctor a lab customer named (referrals.service): by name, or by My Turn Doctor ID resolved to a
+// clinic (`doctorBusiness`), whose doctor accepts or rejects the referral.
+const referral = new Schema(
+  {
+    doctorName: String,
+    doctorCode: String,
+    doctorBusiness: ref('Provider'),
+    clinicName: String,
+    status: { type: String, enum: ['named', 'pending', 'accepted', 'rejected'], default: 'named' },
+    respondedAt: Date,
+    respondedBy: ref('User'),
+  },
+  { _id: false },
+);
+
 export const Token = make(
   'Token',
   {
@@ -68,6 +97,11 @@ export const Token = make(
     travelComputedAt: Date,
     queueEstimate: { type: queueEstimate, default: undefined },
     recommendation: String,
+    // A follow-up visit: the follow-up (set by the doctor) this booking used, and that it was booked as one.
+    followUp: ref('FollowUp'),
+    isFollowUp: { type: Boolean, default: false },
+    report: { type: report, default: undefined },
+    referral: { type: referral, default: undefined },
     services: { type: [bookedService], default: undefined },
     totalDurationMinutes: Number,
     totalPricePaise: Number,
@@ -108,5 +142,6 @@ export const Token = make(
     ],
     [{ business: 1, serviceDay: 1, status: 1 }, {}],
     [{ user: 1, serviceDay: -1 }, {}],
+    [{ 'referral.doctorBusiness': 1, createdAt: -1 }, {}],
   ],
 );

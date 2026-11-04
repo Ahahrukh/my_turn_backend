@@ -2,7 +2,8 @@
 // and who may see them. A business is filled in as a `draft`, submitted (`pending`, businesses.service.submit), then an
 // admin approves or rejects it (admin.service.reviewProvider); a rejected business can be edited and resubmitted.
 import { randomUUID } from 'node:crypto';
-import { Provider, ProviderType } from '../../models/index.js';
+import { canViewReport, reportTokenOf } from '../queue/reports.service.js';
+import { Token, Provider, ProviderType } from '../../models/index.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
 import { env } from '../../config/env.js';
@@ -275,7 +276,12 @@ export async function localFile(user, permissions, key, { storage }) {
   ensure(storage?.driver === 'local', 404, 'NOT_FOUND', 'File not found');
   const parsed = parseKey(key);
   ensure(parsed, 404, 'NOT_FOUND', 'File not found');
-  await viewableBusiness(user, permissions, parsed.businessId);
+  // a lab report: its customer, the lab or a reviewer (reports.service); a business document: owner or reviewer
+  const reportToken = reportTokenOf(key);
+  if (reportToken) {
+    const token = await Token.findById(reportToken).lean();
+    ensure(token && (await canViewReport(user, permissions, token)), 403, 'FORBIDDEN', 'You cannot open this file');
+  } else await viewableBusiness(user, permissions, parsed.businessId);
   const stored = await storage.head(key);
   ensure(stored, 404, 'NOT_FOUND', 'File not found');
   return { path: storage.pathOf(key), contentType: stored.contentType };

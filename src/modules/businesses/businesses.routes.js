@@ -183,6 +183,8 @@ const serviceFields = {
   name: text(80),
   durationMinutes: z.number().int().min(5).max(480),
   pricePaise: z.number().int().min(0).max(100000000),
+  // Follow-up only: customers can't pick it; the doctor's follow-up books it automatically when due.
+  isFollowUp: z.boolean().optional(),
 };
 const serviceBody = z.object(serviceFields).strict();
 const servicePatch = z

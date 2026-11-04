@@ -4,6 +4,7 @@ import { validate, text, url, address, location, id, params } from '../../common
 import { authenticate } from '../../middleware/auth.js';
 import { SEXES } from '../../models/index.js';
 import * as controller from './users.controller.js';
+import * as queueController from '../queue/queue.controller.js';
 export const userRoutes = Router();
 userRoutes.use(authenticate);
 userRoutes.get('/me', controller.me);
@@ -54,6 +55,12 @@ userRoutes.patch(
   controller.updateMe,
 );
 userRoutes.get('/me/booking-eligibility', controller.eligibility);
+// The customer's open follow-ups ("come back on 12 Nov"), soonest first; `business` narrows to one business.
+userRoutes.get(
+  '/me/follow-ups',
+  validate(z.object({ business: id.optional() }).strict(), 'query'),
+  queueController.myFollowUps,
+);
 // Favourite doctors / barbers (spec 2026-11-02): starred and shown first when booking at that business.
 userRoutes.put(
   '/me/favourites/professionals',

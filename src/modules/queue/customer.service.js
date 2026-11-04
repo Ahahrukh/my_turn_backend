@@ -22,6 +22,7 @@ import {
 } from './queue.shared.js';
 import { view, views } from './queue.views.js';
 import { candidateLeft } from './turn-offers.service.js';
+import { release as releaseFollowUp } from './follow-ups.service.js';
 
 // ---------- Travel refresh ----------
 /** Recompute travel for a token at most this often (Google answers are also cached per place, travel.service). */
@@ -162,6 +163,7 @@ export async function cancel(user, tokenId, { reason } = {}) {
     // A running-late customer who cancels ends their turn offer; a customer being offered a turn who cancels declines it.
     await endOpenOffer(token._id, 'cancelled', session);
     await candidateLeft(business, token, session);
+    await releaseFollowUp(token, session); // a cancelled follow-up visit frees the follow-up again
     await notify(
       [
         {

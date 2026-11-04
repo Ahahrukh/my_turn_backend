@@ -5,6 +5,7 @@ import { validate, params, text, pagination, mobile, day, time, dateTime, coordi
 import { TOKEN_STATUSES } from '../../models/index.js';
 import { TOKEN_CODE_PATTERN } from './queue.logic.js';
 import * as controller from './queue.controller.js';
+import { documentBody } from '../uploads/uploads.routes.js';
 const statusList = z
   .string()
   .transform((v) =>
@@ -67,6 +68,19 @@ businessQueueRoutes.post(
         note: text(500).optional(),
         services: serviceIds.optional(),
         professional: professionalRef.optional(),
+        // the referring doctor (labs): a name, a My Turn Doctor ID ("MTD100001"), or both
+        referral: z
+          .object({
+            doctorName: text(100).optional(),
+            doctorCode: z
+              .string()
+              .trim()
+              .regex(/^(MTD|BUS)\d{6,9}$/i, 'Use a doctor ID like MTD100001')
+              .optional(),
+          })
+          .strict()
+          .refine((v) => v.doctorName || v.doctorCode, "Enter the doctor's name or My Turn ID")
+          .optional(),
         idempotencyKey: z.uuid(),
         ...bodyPoint,
       })
@@ -150,6 +164,53 @@ businessQueueRoutes.post(
   validate(z.object({ message: z.string().trim().min(3).max(500) }).strict()),
   controller.broadcast,
 );
+// Referrals naming this clinic's doctor (bookings at labs), newest first.
+businessQueueRoutes.get(
+  '/:businessId/referrals',
+  params('businessId'),
+  validate(
+    pagination
+      .extend({
+        status: z
+          .string()
+          .transform((v) =>
+            v
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          )
+          .pipe(z.array(z.enum(['pending', 'accepted', 'rejected'])))
+          .optional(),
+      })
+      .strict(),
+    'query',
+  ),
+  controller.referrals,
+);
+businessQueueRoutes.get(
+  '/:businessId/follow-ups',
+  params('businessId'),
+  validate(
+    z
+      .object({
+        from: day.optional(),
+        to: day.optional(),
+        status: z
+          .string()
+          .transform((v) =>
+            v
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          )
+          .pipe(z.array(z.enum(['pending', 'reminded', 'used', 'missed', 'cancelled'])))
+          .optional(),
+      })
+      .strict(),
+    'query',
+  ),
+  controller.businessFollowUps,
+);
 businessQueueRoutes.get(
   '/:businessId/customers',
   params('businessId'),
@@ -193,3 +254,45 @@ tokenRoutes.post(
 );
 for (const action of ['complete', 'skip', 'no-show', 'confirm', 'reject'])
   tokenRoutes.post(`/:tokenId/${action}`, params('tokenId'), controller.act(action));
+// "Come back in N days" (owner or staff with queue.manage) on a called / completed visit: `afterDays` (1–365) or an
+// exact `dueDay`; the customer is told now and reminded the day before.
+tokenRoutes.post(
+  '/:tokenId/follow-up',
+  params('tokenId'),
+  validate(
+    z
+      .object({
+        afterDays: z.number().int().min(1).max(365).optional(),
+        dueDay: day.optional(),
+        note: text(300).optional(),
+      })
+      .strict()
+      .refine((v) => (v.afterDays === undefined) !== (v.dueDay === undefined), 'Send afterDays or dueDay'),
+  ),
+  controller.setFollowUp,
+);
+// Lab reports (owner or staff with queue.manage; the customer may read): attach an uploaded file, open it, send it
+// on WhatsApp. The upload itself is `POST /uploads/presign {purpose:'report', tokenId, …}` then a PUT to storage.
+tokenRoutes.post(
+  '/:tokenId/report',
+  params('tokenId'),
+  validate(documentBody.omit({ documentType: true })),
+  controller.attachReport,
+);
+tokenRoutes.get('/:tokenId/report', params('tokenId'), controller.reportLink);
+tokenRoutes.get('/:tokenId/report/whatsapp', params('tokenId'), controller.reportWhatsapp);
+// Referrals: the named doctor's clinic accepts or rejects.
+for (const action of ['accept', 'reject'])
+  tokenRoutes.post(`/:tokenId/referral/${action}`, params('tokenId'), controller.referral(action));
+// Public report download for the WhatsApp link (signed, REPORT_LINK_DAYS): mounted under /reports, no sign-in.
+export const reportRoutes = Router();
+reportRoutes.get(
+  '/:tokenId/download',
+  params('tokenId'),
+  validate(z.object({ exp: z.string(), sig: z.string() }).strict(), 'query'),
+  controller.reportDownload,
+);
+// Follow-up routes, mounted under /follow-ups.
+export const followUpRoutes = Router();
+followUpRoutes.use(authenticate);
+followUpRoutes.delete('/:followUpId', params('followUpId'), controller.cancelFollowUp);

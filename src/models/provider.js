@@ -36,6 +36,8 @@ const service = new Schema({
   durationMinutes: { type: Number, required: true, min: 1 },
   pricePaise: { type: Number, required: true, min: 0 },
   sortOrder: { type: Number, default: 0 },
+  // Follow-up only: never picked by customers; booked automatically when the doctor's follow-up is due (follow-ups.service).
+  isFollowUp: { type: Boolean, default: false },
 });
 
 // A doctor, barber or staff member of the business (spec 2026-11-02). Each active one has their own line: tokens

@@ -282,13 +282,20 @@ export function placeInQueue(business, day, { bookings, availability }, travelMi
  * not offer. Without ids: `{ services: undefined, totalDurationMinutes: undefined, totalPricePaise: undefined,
  * minutes: SLOT_MINUTES }`.
  */
-export function bookedServices(business, serviceIds) {
+export function bookedServices(business, serviceIds, { allowFollowUp = false } = {}) {
   if (!serviceIds?.length)
     return { services: undefined, totalDurationMinutes: undefined, totalPricePaise: undefined, minutes: SLOT_MINUTES };
   const offered = new Map((business.services ?? []).map((s) => [String(s._id), s]));
   const services = serviceIds.map((id) => {
     const found = offered.get(String(id));
     ensure(found, 422, 'INVALID_SERVICE', 'Choose services this business offers.');
+    // the cheaper follow-up visit is never picked by hand: the doctor's follow-up books it when it is due
+    ensure(
+      allowFollowUp || !found.isFollowUp,
+      422,
+      'FOLLOW_UP_ONLY',
+      `${found.name} is booked automatically when your follow-up is due.`,
+    );
     return {
       service: found._id,
       name: found.name,

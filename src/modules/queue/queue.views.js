@@ -22,6 +22,7 @@ import {
   tokenLabel,
 } from './queue.logic.js';
 import { liveTokens } from './queue.shared.js';
+import { followUpsFrom, windowOf } from './follow-ups.service.js';
 
 /**
  * Live queue numbers for one business (cheap enough to poll every 10–15 s). `nextSlot` is the next free grid slot (for
@@ -99,7 +100,12 @@ export async function liveQueue(businessId) {
   return queueStats(business);
 }
 
-const viewFields = ({ idempotencyKey, active, __v, ...token }) => token;
+const viewFields = ({ idempotencyKey, active, __v, report, ...token }) => ({
+  ...token,
+  // the report without its storage key (open it with GET /tokens/:id/report); `ready` is what clients check
+  report: report ? { ...withoutKey(report), ready: Boolean(report.readyAt) } : null,
+});
+const withoutKey = ({ key, ...rest }) => rest;
 /**
  * The turn offers the tokens take part in: `late` = the latest offer of each late token (by token id), `incoming` =
  * open, unexpired offers made to the tokens (by candidate token id) and `names` = the candidates' names of open offers
@@ -188,6 +194,10 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
       )
     : null;
   const offers = await offersFor(tokens, { forBusiness, session });
+  const followUps = await followUpsFrom(
+    tokens.map((t) => t._id),
+    session,
+  );
   return tokens.map((token) => {
     const business = businesses.get(String(token.business)) ?? null;
     const today = business ? todayOf(business) : localNow().day;
@@ -207,6 +217,18 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
       leaveBy: leaveByOf(token),
       queueEstimate: token.queueEstimate ?? null,
       recommendation: token.recommendation ?? null,
+      // the follow-up the doctor set from this visit ("come back on 12 Nov"), if any
+      followUpSet: followUps.has(String(token._id))
+        ? (({ _id, dueDay, status, note, afterDays }) => ({
+            _id,
+            dueDay,
+            status,
+            note: note ?? null,
+            afterDays: afterDays ?? null,
+            window: windowOf(dueDay),
+          }))(followUps.get(String(token._id)))
+        : null,
+      isFollowUp: Boolean(token.isFollowUp),
       lateAt: token.lateAt ?? null,
       lateMoves: token.lateMoves ?? 0,
       businessDetails: business,

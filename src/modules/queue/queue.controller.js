@@ -1,5 +1,6 @@
 import { handle } from '../../common/http.js';
 import * as service from './queue.service.js';
+import { uploadContext } from '../../common/upload-context.js';
 export const book = handle(
   (req) => service.book(req.user, req.params.businessId, req.input.body, req.app.locals.travel),
   201,
@@ -38,3 +39,42 @@ export const reschedule = handle(async (req) =>
   ),
 );
 export const act = (action) => handle((req) => service.act(req.user, req.params.tokenId, action));
+// Follow-ups (follow-ups.service.js): set on a visit by the business, listed for the customer and the business.
+export const setFollowUp = handle((req) => service.setFollowUp(req.user, req.params.tokenId, req.input.body), 201);
+export const cancelFollowUp = handle((req) => service.cancelFollowUp(req.user, req.params.followUpId));
+export const myFollowUps = handle((req) => service.myFollowUps(req.user, req.input.query));
+export const businessFollowUps = handle((req) =>
+  service.businessFollowUps(req.user, req.params.businessId, req.input.query),
+);
+// Lab reports (reports.service.js) and referrals (referrals.service.js).
+export const attachReport = handle(
+  async (req) =>
+    service.view(await service.attachReport(req.user, req.params.tokenId, req.input.body, uploadContext(req)), {
+      forBusiness: true,
+    }),
+  201,
+);
+export const reportLink = handle((req) =>
+  service.reportLink(req.user, req.permissions, req.params.tokenId, uploadContext(req)),
+);
+export const reportWhatsapp = handle((req) => service.whatsappLink(req.user, req.params.tokenId, uploadContext(req)));
+export async function reportDownload(req, res) {
+  const file = await service.reportDownload(req.params.tokenId, req.input.query, uploadContext(req));
+  if (file.redirect) return res.redirect(302, file.redirect);
+  res.setHeader('Cross-Origin-Resource-Policy', 'cross-origin');
+  res.sendFile(file.path, {
+    headers: {
+      'Content-Type': file.contentType,
+      'Content-Disposition': `inline; filename="${String(file.fileName ?? 'report').replace(/[^\w.\- ]+/g, '_')}"`,
+      'Cache-Control': 'private, no-store',
+    },
+  });
+}
+export const referral = (action) =>
+  handle(async (req) =>
+    service.view(await service.respondReferral(req.user, req.params.tokenId, action), { forBusiness: true }),
+  );
+export const referrals = handle(async (req) => {
+  const page = await service.referralsForDoctor(req.user, req.params.businessId, req.input.query);
+  return { ...page, items: await service.views(page.items, { forBusiness: true }) };
+});

@@ -239,7 +239,7 @@ test("a new business gets its type's standard menu once, and only the names it d
   const catalog = ok(await get('/providers/catalog', barber));
   const menu = catalog.types.find((t) => t.key === 'barber').defaultServices;
   assert.ok(menu.length >= 5);
-  assert.deepEqual(menu[0], { name: 'Hair Cut', durationMinutes: 15, pricePaise: 10000 });
+  assert.deepEqual(menu[0], { name: 'Hair Cut', durationMinutes: 15, pricePaise: 10000, isFollowUp: false });
   // the owner adds one by hand first; the defaults skip that name (case-insensitive)
   ok(
     await post(`/businesses/${shop._id}/services`, barber, {

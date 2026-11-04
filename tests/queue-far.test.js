@@ -225,6 +225,7 @@ test('the 60 km clinic early in the day: reachable, 98 min of travel, a turn at 
     holdMinutes: 10,
     professional: null,
     professionals: 0,
+    followUp: null,
   });
   const token = ok(await join(users[3], sixty, HOME), 201);
   assert.deepEqual(

@@ -10,9 +10,19 @@
 //   queue.shared.js              database helpers shared by the files above (incl. moving a token to another slot)
 //   queue.logic.js               pure rules: statuses, call order, position and wait, queue placement, running late,
 //                                token codes
-export { queueStats, liveQueue } from './queue.views.js';
+export { queueStats, liveQueue, view, views } from './queue.views.js';
+export { attachReport, reportLink, whatsappLink, download as reportDownload } from './reports.service.js';
+export { respond as respondReferral, listForDoctor as referralsForDoctor } from './referrals.service.js';
 export { book, walkIn, queueEstimate } from './booking.service.js';
 export { mine, detail, cancel, changeSlot, isOwnToken, arrive } from './customer.service.js';
 export { late, acceptOffer, declineOffer, createOfferSweeper, sweepExpiredOffers } from './turn-offers.service.js';
 export { act, next, call, giveTurn, reschedule, pause, setAvailability, broadcast } from './queue-actions.service.js';
 export { listForBusiness, customers, analytics } from './business-reads.service.js';
+export {
+  setFollowUp,
+  cancelFollowUp,
+  mine as myFollowUps,
+  listForBusiness as businessFollowUps,
+  createFollowUpSweeper,
+  sweepFollowUps,
+} from './follow-ups.service.js';

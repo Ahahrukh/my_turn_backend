@@ -3,11 +3,17 @@
 // `menuFor(type)` is what the catalog and the defaults endpoint use: the ProviderType's saved `defaultServices`, else
 // this list, so the menus work before `npm run seed` has stored them.
 const menu = (rows) =>
-  rows.map(([name, durationMinutes, rupees]) => ({ name, durationMinutes, pricePaise: rupees * 100 }));
+  rows.map(([name, durationMinutes, rupees, extra]) => ({
+    name,
+    durationMinutes,
+    pricePaise: rupees * 100,
+    ...(extra ?? {}),
+  }));
 export const MENUS = {
   doctor: menu([
     ['Consultation', 10, 300],
-    ['Follow-up visit', 10, 200],
+    // follow-up only: the doctor sets it after a visit; the patient's next booking in the window becomes this
+    ['Follow-up visit', 10, 200, { isFollowUp: true }],
   ]),
   lab: menu([
     ['CBC (Complete Blood Count)', 10, 300],

@@ -18,6 +18,7 @@ const defaultService = new Schema(
     name: { type: String, required: true },
     durationMinutes: { type: Number, required: true },
     pricePaise: { type: Number, required: true },
+    isFollowUp: { type: Boolean, default: false },
   },
   { _id: false },
 );

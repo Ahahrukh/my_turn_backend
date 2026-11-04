@@ -42,6 +42,8 @@ import {
   slotError,
 } from './queue.shared.js';
 import { view } from './queue.views.js';
+import { applyFollowUp, dueFollowUp, markUsed } from './follow-ups.service.js';
+import { notifyReferral, resolveReferral } from './referrals.service.js';
 
 /** Next number in the business's sequence for the day and a free token code, then the token (inside the caller's
  *  transaction; the caller runs prepareTokenCounter before starting it). */
@@ -188,9 +190,14 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
   if (previous) return view(previous);
   await requireMembership(user);
   const business = await approvedBusiness(businessId);
-  const booked = bookedServices(business, input.services);
   const professional = professionalFor(business, input.professional);
   const placement = bookingDay(business, input);
+  // A follow-up the doctor set, due on this day: the visit is booked as the follow-up service (its fee), not what
+  // the customer picked (follow-ups.service).
+  const followUp = await dueFollowUp(user, business, placement.serviceDay);
+  const booked = applyFollowUp(business, bookedServices(business, input.services), followUp);
+  // "Referred by": the doctor who sent the customer (labs); a My Turn Doctor ID starts a request to that doctor
+  const referral = await resolveReferral(input.referral);
   const requested = requestedStart(business, placement.serviceDay, input.slotStart);
   const counterKey = await prepareTokenCounter(business._id, placement.serviceDay);
   try {
@@ -218,11 +225,15 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
         idempotencyKey: input.idempotencyKey,
         recommendation,
         ...serviceFields(booked),
+        ...(followUp ? { followUp: followUp._id, isFollowUp: true } : {}),
+        ...(referral ? { referral } : {}),
         ...(trip ?? {}),
       },
       async (created, session) => {
         if (await hasActiveToken(business._id, user._id, placement.serviceDay, session, created._id))
           throw alreadyActive();
+        if (followUp) await markUsed(followUp, created, session);
+        await notifyReferral(created, business, session);
         const label = displayCode(created);
         await notify(
           input.type === 'queue'
@@ -275,7 +286,8 @@ export async function walkIn(actor, businessId, input) {
   );
   if (previous) return view(previous, { forBusiness: true });
   const business = await requireProviderAccess(actor, businessId, MANAGE);
-  const booked = bookedServices(business, input.services);
+  // the business may book the follow-up visit for an offline patient by hand
+  const booked = bookedServices(business, input.services, { allowFollowUp: true });
   const professional = professionalFor(business, input.professional);
   const today = todayOf(business);
   const day = input.day ?? dayOfStart(business, input.slotStart) ?? today;
@@ -327,10 +339,11 @@ export async function walkIn(actor, businessId, input) {
 export async function queueEstimate(user, businessId, { services, professional: named, ...near }, travel) {
   const business = await approvedBusiness(businessId);
   ensureAcceptingTokens(business);
-  const booked = bookedServices(business, services);
   const wanted = professionalFor(business, named);
   const today = todayOf(business);
   checkBookingDay(business, 'queue', today);
+  const followUp = await dueFollowUp(user, business, today);
+  const booked = applyFollowUp(business, bookedServices(business, services), followUp);
   const origin = originOf(user, near);
   const trip = origin && travel ? await travel.travelFor(origin, business) : null;
   const locationUsed = !trip ? 'none' : near?.latitude !== undefined ? 'device' : 'profile';
@@ -365,5 +378,7 @@ export async function queueEstimate(user, businessId, { services, professional: 
     // the doctor / barber the turn is with (the one named, or the soonest for "any"); null on a single-line business
     professional: professional ? publicProfessional(professional) : null,
     professionals: activeProfessionals(business).length,
+    // a due follow-up: the visit is booked as the follow-up service (its name and fee in `services`)
+    followUp: followUp ? { _id: followUp._id, dueDay: followUp.dueDay, applied: booked.applied } : null,
   };
 }
