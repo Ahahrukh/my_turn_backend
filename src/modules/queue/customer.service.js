@@ -157,8 +157,10 @@ export async function cancel(user, tokenId, { reason } = {}) {
   if (found.status === 'cancelled') return view(found);
   const token = await queueChange(found.business, async (business, session) => {
     const token = await findToken(tokenId, session);
-    if (token.status === 'called') throw invalidState('You are already being served.');
-    if (!OPEN_STATUSES.includes(token.status)) throw invalidState('This token can no longer be cancelled.');
+    // a called customer may still cancel ("Cancel my queue" on the turn alert): the counter is free for the next one
+    const wasCalled = token.status === 'called';
+    if (!wasCalled && !OPEN_STATUSES.includes(token.status))
+      throw invalidState('This token can no longer be cancelled.');
     setStatus(token, 'cancelled', { cancelledAt: new Date(), cancelledBy: user._id, cancellationReason: reason });
     await token.save({ session });
     // A running-late customer who cancels ends their turn offer; a customer being offered a turn who cancels declines it.
@@ -172,7 +174,9 @@ export async function cancel(user, tokenId, { reason } = {}) {
           user: business.owner,
           type: 'queue',
           title: 'Token cancelled',
-          message: `${token.customerName || 'A customer'} cancelled token ${displayCode(token)}.`,
+          message: wasCalled
+            ? `${token.customerName || 'A customer'} cancelled token ${displayCode(token)} while being called. Call the next customer.`
+            : `${token.customerName || 'A customer'} cancelled token ${displayCode(token)}.`,
           resourceId: token._id,
         },
       ],
@@ -193,6 +197,14 @@ export async function arrive(user, tokenId) {
     if (!isCustomer) await requireProviderAccess(user, business._id, MANAGE, session);
     const token = await findToken(tokenId, session);
     if (token.status === 'arrived') return token;
+    if (token.status === 'called') {
+      // "I've reached" on the turn alert: the token stays called; the business sees the check-in
+      if (!token.arrivedAt) {
+        token.arrivedAt = new Date();
+        await token.save({ session });
+      }
+      return token;
+    }
     if (!['waiting', 'confirmed'].includes(token.status))
       throw invalidState(
         token.status === 'pending'

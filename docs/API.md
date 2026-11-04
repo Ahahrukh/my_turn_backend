@@ -1133,3 +1133,10 @@ Spec `docs/superpowers/specs/2026-11-03-follow-ups-reports-referrals-design.md` 
 ## 19. Admin accounts: one device at a time
 
 An account with the `admin` role is signed in on **one device**: every sign-in (`POST /auth/login`, `POST /auth/otp/verify`, a password reset) first ends the account's other sessions (`auth.service signIn` → `endSessions`: the access-token `sessionVersion` is bumped, refresh sessions and push devices are deleted). The earlier device's next request fails with **`401 SESSION_REPLACED`** "This session has ended because the account was signed in on another device. Please sign in again.", and its refresh token with `401 INVALID_REFRESH_TOKEN`. Clients sign that device out and show why (web: an alert on the sign-in screens; Android: a banner above the sign-in flow). Customer and business accounts are unchanged: they stay signed in on every device, and an ended session there still answers `401 INVALID_TOKEN` (sign-out, password reset, role change).
+
+## 20. The turn alert's two actions (2026-11-04)
+
+The turn alert ("It's almost your turn" / "It's your turn now") offers **I've reached** and **Cancel my queue** on both clients (plus "Running late? Move me to the next turn" when the server allows it, and "Remind me later").
+
+- **POST `/tokens/:tokenId/arrive`** now also accepts a **`called`** token: it stays `called` and gets `arrivedAt` (the business sees the check-in); calling it again is harmless. Other statuses behave as before (`waiting` / `confirmed` → `arrived`; `pending` and finished tokens → `409 INVALID_STATE`).
+- **POST `/tokens/:tokenId/cancel`** now also accepts a **`called`** token (it used to answer `409 INVALID_STATE` "You are already being served."): the token becomes `cancelled`, the counter is free (`nowServing` null) and the owner is told "Token cancelled … while being called. Call the next customer."

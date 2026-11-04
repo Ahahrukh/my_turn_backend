@@ -250,10 +250,10 @@ test('the line follows time slots; arrived customers can be called out of turn; 
   assert.equal(ok(await post(`/tokens/${tokens[3].token._id}/complete`, staff)).status, 'completed');
   fails(await post(`/tokens/${tokens[3].token._id}/skip`, stranger), 403, 'FORBIDDEN');
 });
-test('customers cancel their own tokens until they are called', async () => {
+test('customers cancel their own tokens; a stranger cannot', async () => {
   fails(await post(`/tokens/${tokens[4].token._id}/cancel`, stranger), 403, 'FORBIDDEN');
   ok(await post(`/tokens/${tokens[4].token._id}/call`, owner));
-  fails(await post(`/tokens/${tokens[4].token._id}/cancel`, tokens[4].user), 409, 'INVALID_STATE');
+  // a called customer may still cancel ("Cancel my queue" on the turn alert): turn-alert-actions.test.js
   const cancelled = ok(await post(`/tokens/${tokens[6].token._id}/cancel`, tokens[6].user, { reason: 'Running late' }));
   assert.equal(cancelled.status, 'cancelled');
   assert.equal(cancelled.live, null);
