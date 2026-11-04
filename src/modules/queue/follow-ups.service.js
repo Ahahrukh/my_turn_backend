@@ -11,6 +11,7 @@ import { requireProviderAccess, findPublicProviders } from '../providers/provide
 import { timezoneOf } from '../businesses/hours.js';
 import { todayOf } from './queue.logic.js';
 import { MANAGE, READ, findToken, notify } from './queue.shared.js';
+import { expireLabReferrals } from './lab-referrals.service.js';
 
 /** The window around the due day in which a visit counts as the follow-up: a day early, up to three days late. */
 export const FOLLOW_UP_BEFORE_DAYS = 1;
@@ -252,7 +253,9 @@ export async function sweepFollowUps(at = clockNow()) {
     { status: { $in: OPEN_STATUSES }, expiresAt: { $lte: at } },
     { $set: { status: 'missed' } },
   );
-  return { reminded, missed: expired.modifiedCount };
+  // the same tick closes lab referrals nobody booked (lab-referrals.service)
+  const labReferralsExpired = await expireLabReferrals(at);
+  return { reminded, missed: expired.modifiedCount, labReferralsExpired };
 }
 /** How often the sweeper runs. */
 export const FOLLOW_UP_SWEEP_MS = 15 * 60000;

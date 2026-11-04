@@ -431,7 +431,7 @@ Active = `pending, waiting, confirmed, arrived, called`. `in_service` is not use
 | `called`, `skipped` | no-show (business) | `no_show` | queue "Marked as no-show" |
 | `pending`, `waiting`, `confirmed`, `arrived` | cancel (customer) | `cancelled` | owner: queue "Token cancelled" |
 
-Calling anyone (Call Next or call) first **completes** whoever is still `called` that day. The line order is by time slot (`slotStart`, then number): `arrived`, `waiting` and `confirmed` tokens; `pending` is never in the line. An arrived customer can be called out of turn with `/tokens/:id/call`. After every queue change each customer in today's line with `TURN_ALERT_AHEAD` (default 3) or fewer people ahead gets one turn notification "It's almost your turn" (once per token). Repeating an action that already happened returns the token unchanged; any other invalid move is `409 INVALID_STATE` with a user-facing message.
+Calling anyone (Call Next or call) first **completes** whoever is still `called` that day. The line order is by time slot (`slotStart`, then number): `arrived`, `waiting` and `confirmed` tokens; `pending` is never in the line. An arrived customer can be called out of turn with `/tokens/:id/call`. After every queue change each customer in today's line with `TURN_ALERT_AHEAD` (default 2) or fewer people ahead gets one turn notification "It's almost your turn" (once per token). Repeating an action that already happened returns the token unchanged; any other invalid move is `409 INVALID_STATE` with a user-facing message.
 
 **Wait estimate (one formula, computed by the server):** `peopleAhead` = tokens before this one in the line (active tokens of today with an earlier `slotStart`) + 1 if someone else is being served; `estimatedWaitMinutes = max(slotStart − now, 0)` in minutes (`peopleAhead × avgServiceMinutes` for old tokens without a slot); `leaveInMinutes` follows `leaveBy`: queue tokens `max(estimatedWaitMinutes − travelMinutes (0 when unknown) − 2, 0)`, appointments `max(estimatedWaitMinutes − 10, 0)`. It works the same for exact queue turns and grid slots. For someone joining the queue now use `GET /businesses/:id/queue/estimate` (3.1); queue stats' `estimatedWaitMinutes` is the clinic wait (the estimate's `queueWaitMinutes`).
 
@@ -440,7 +440,7 @@ Calling anyone (Call Next or call) first **completes** whoever is still `called`
 | field | notes |
 |---|---|
 | `_id`, `business`, `user?`, `createdBy` | `user` is absent for walk-ins |
-| `tokenCode` | `"TKN910MT"`: **show this big everywhere a token appears**. `TKN` + 3 random digits + `MT`, unique per business per service day (also on walk-ins); `null` only on tokens made before codes existed |
+| `tokenCode` | `"TKN0007-RC"`: **show this big everywhere a token appears**. `TKN` + the day's serial number (4 digits, `0001` for the day's first token, in booking order) + `-` + the first two letters of the business name (`RC` at Rawat Care Clinic, `ZE` at Zeta Diagnostics), unique per business per service day (also on walk-ins); a token moved to another day gets that day's next serial. Tokens made before 2026-11-03 keep their `TKN910MT` codes; `null` only on tokens made before codes existed |
 | `tokenNumber`, `tokenLabel` | `7`, `"A7"`: the internal booking sequence (kept for ordering and older clients) |
 | `type` | `queue` or `appointment` |
 | `serviceDay`, `slot`, `slotStart`, `slotEnd` | day of the token and the time it holds (`"11:20"`, ISO start and end): 10 minutes, or the summed duration of its `services`. A grid slot for appointments and walk-ins, an exact turn at any whole minute for queue joins (`"13:25"`); older tokens may have no slot |
@@ -595,7 +595,7 @@ Two simultaneous bookings never get the same slot and never overlap: every booki
 
 Anyone else gets `403 FORBIDDEN`; a business that is not approved returns `404 PROVIDER_UNAVAILABLE`.
 
-**GET `/businesses/:businessId/tokens`**: query `day` (default today) or a `from`/`to` day range, `status` (one status or a comma list, e.g. `waiting,arrived`), `professional` (one person's line), `code` (a token code like `TKN910MT`, case-insensitive; searches every day unless `day`/`from`/`to` is given; `422` for another format), `page`, `limit` (≤500, default 200). Sorted by day, then slot time, then number. Returns `{ items: [token, business view], total, page, limit, day, queue }` (`day` is `null` for ranges; `queue` = queue stats). Drives Manage Queue (today, active statuses), Biz Appointments (Today / Upcoming = `from` tomorrow / Past = `to` yesterday) and history.
+**GET `/businesses/:businessId/tokens`**: query `day` (default today) or a `from`/`to` day range, `status` (one status or a comma list, e.g. `waiting,arrived`), `professional` (one person's line), `code` (a token code like `TKN0001-RC` or an older `TKN910MT`, case-insensitive; searches every day unless `day`/`from`/`to` is given; `422` for another format), `page`, `limit` (≤500, default 200). Sorted by day, then slot time, then number. Returns `{ items: [token, business view], total, page, limit, day, queue }` (`day` is `null` for ranges; `queue` = queue stats). Drives Manage Queue (today, active statuses), Biz Appointments (Today / Upcoming = `from` tomorrow / Past = `to` yesterday) and history.
 
 **POST `/businesses/:businessId/queue/next`** — Call Next, body `{ "professionalId": "<id>" }` on a business with a team (whose next customer; `422 PROFESSIONAL_REQUIRED` without it, `422 INVALID_PROFESSIONAL`), no body otherwise: `{ completed: token|null, called: token|null, queue }`. Only that line's customer is completed and called; two professionals can be serving at the same time. Completes whoever is being served, then calls the first in line and sets `currentToken`. When the first in line is **running late with an open turn offer**, it is skipped: its turn is given to the next in line (as give turn below: the two swap slots, the offer ends with `given`, the next one is called), so the usual button does the sensible thing. When nobody is waiting but someone was being served, that customer is completed and `called` is `null`. Errors: `409 QUEUE_PAUSED`, `409 QUEUE_EMPTY` ("Nobody is waiting in the queue right now.").
 
@@ -1051,3 +1051,85 @@ The customer's favourites (`User.favouriteProfessionals`, `[{ business, professi
 - **DELETE `/users/me/favourites/professionals/:businessId/:professionalId`** → the user (no error when it was not a favourite).
 
 **Queue stats with a team** (`GET /businesses/:id/queue`, business detail `queue`, every business-side list): `professionals[]` with, per active person, `{ _id, name, role, photoUrl, isAvailable, sortOrder, currentToken, waitingCount, arrivedCount, nowServing, estimatedWaitMinutes (that line's clinic wait), nextSlot, remainingToday }`; the business-wide `estimatedWaitMinutes` is the soonest line's. Business lists keep one `queueEstimate`: the best line's.
+
+## 15. Follow-ups (the doctor sets "come back in N days")
+
+Spec `docs/superpowers/specs/2026-11-03-follow-ups-reports-referrals-design.md`. A customer never picks the cheaper "Follow-up visit" themselves: the doctor sets the follow-up after a visit, the customer is reminded the day before, and when they book on the follow-up day the visit is booked **as the follow-up automatically**, at the follow-up fee.
+
+**The follow-up service.** Any service may be flagged `isFollowUp: true` (`POST`/`PATCH /businesses/:id/services`; the clinic's standard menu has "Follow-up visit", 10 min, ₹200, flagged). Customers cannot send a flagged service in `services` (`422 FOLLOW_UP_ONLY` "Follow-up visit is booked automatically when your follow-up is due."); walk-ins may. Clients hide it from the picker.
+
+**POST `/tokens/:tokenId/follow-up`** (owner or staff with `queue.manage`; the visit must be `called` or `completed`, else `409 INVALID_STATE`) — `{"afterDays":10,"note":"Bring the ECG report"}` or `{"dueDay":"2026-11-13"}` (exactly one of `afterDays` 1–365 / `dueDay`; `dueDay` later than today, else `422 INVALID_DAY`). Any open follow-up of the same customer at the business, or from the same visit, is cancelled first. Returns the follow-up and tells the customer (`follow_up` notification "Follow-up set"):
+
+```json
+{"_id":"…","business":"…","professional":"…","professionalName":"Dr Sharma","user":"…","customerName":"Ramesh","fromToken":"…","dueDay":"2026-11-13","afterDays":10,"note":"Bring the ECG report","status":"pending","remindAt":"2026-11-12T03:30:00.000Z","expiresAt":"2026-11-17T18:30:00.000Z","window":{"from":"2026-11-12","to":"2026-11-16"},"dueNow":false,"serviceName":"Follow-up visit","servicePricePaise":20000,"businessDetails":{…}}
+```
+
+- `window` is `dueDay − 1 … dueDay + 3` (`FOLLOW_UP_BEFORE_DAYS`, `FOLLOW_UP_AFTER_DAYS`): a booking on any of those days counts. `status`: `pending` → `reminded` (the reminder went out) → `used` (booked) | `missed` (window over) | `cancelled`.
+- **The reminder:** a sweeper (`createFollowUpSweeper`, every 15 minutes, started in `server.js`) sends "Follow-up tomorrow" at 09:00 in the business's time zone the day before (`remindAt`), and marks follow-ups past their window `missed`.
+- **Booking inside the window** (`POST /businesses/:id/tokens`, the estimate too): the token's `services` become the business's follow-up service (whatever was sent), `isFollowUp: true`, `followUp` (the id); the follow-up becomes `used`. Rejecting or cancelling that token releases the follow-up back to `pending`. `GET …/queue/estimate` carries `followUp: {_id, dueDay, applied}` (`null` without one) so the join page can say "Follow-up due · booked as Follow-up visit at ₹200".
+- Token views carry `isFollowUp` and `followUpSet` (`{_id, dueDay, status, note, afterDays, window}`: the follow-up set *from* this visit), on customer and business lists alike.
+
+**DELETE `/follow-ups/:followUpId`** (the customer it is for, or the business's `queue.manage`) → the cancelled follow-up; `404 NOT_FOUND`.
+
+**GET `/users/me/follow-ups[?business=<id>]`** → the customer's open follow-ups (`pending`, `reminded`), soonest first, each with `businessDetails` (the public business) — My bookings lists them with "Book now" on the due day.
+
+**GET `/businesses/:businessId/follow-ups[?from&to&status=pending,reminded,used,missed,cancelled]`** (`queue.manage` or `appointments.read`) → the business's follow-ups by due day (default: the open ones from today).
+
+## 16. Lab reports (upload, open, send on WhatsApp)
+
+A lab attaches the report file to the customer's booking; the customer is told and opens it in the app; the lab sends it on WhatsApp with one tap. Files follow the document rules (JPG, PNG, WEBP or PDF, ≤10 MB; section 2.3's storage drivers, key `businesses/{businessId}/report_{tokenId}/{uuid}.{ext}`).
+
+1. **POST `/uploads/presign`** `{"purpose":"report","tokenId":"…","contentType":"application/pdf","sizeBytes":120000,"fileName":"thyroid.pdf"}` (owner or `queue.manage` of the booking's business) → `{driver, method, uploadUrl, headers, key, tokenId, maxBytes}` as for documents (`422 UNSUPPORTED_FILE_TYPE` / `FILE_TOO_LARGE`, `503 UPLOADS_UNAVAILABLE`). PUT the bytes to `uploadUrl` with exactly `headers`.
+2. **POST `/tokens/:tokenId/report`** `{"key":"…","fileName":"thyroid.pdf","contentType":"application/pdf","sizeBytes":120000}` (same access; the booking must not be `pending`, `cancelled` or `no_show`: `409 INVALID_STATE`) → **201** with the business view of the token. The key must belong to this booking (`422 INVALID_UPLOAD_KEY`) and the stored file must exist and match (`422 UPLOAD_NOT_FOUND`, `UPLOAD_MISMATCH`). A second upload replaces the first (the old file is removed). The customer gets a `report` notification "Your report is ready" (`resourceId` = the token).
+3. Token views carry `report` without the storage key: `{fileName, contentType, sizeBytes, uploadedAt, readyAt, sentAt, sentCount, ready}` (`null` before an upload); clients check `ready`.
+
+**GET `/tokens/:tokenId/report`** (the customer who booked, the lab, or `providers.review`; `404 NOT_FOUND` until uploaded, `403 FORBIDDEN` otherwise) → `{url, expiresIn, download, fileName, contentType, sizeBytes, readyAt, …}`: `url` is a 5-minute view link (an S3 presigned GET, or the local driver's authenticated `/uploads/local/…` path), `download` the signed public link below (the Android app opens that one in the browser).
+
+**GET `/tokens/:tokenId/report/whatsapp`** (the lab) → `{"phone":"+919903333333","url":"https://wa.me/919903333333?text=…","message":"Hello Ramesh, your report from City Diagnostics (Thyroid Profile) is ready. Download it here (valid 7 days): https://…/api/v1/reports/<tokenId>/download?exp=…&sig=…","link":"https://…/download?exp=…&sig=…"}`. The client opens `url` (WhatsApp with the message prefilled to the customer's number). Counts as sent (`report.sentAt`, `sentCount` + 1). `404 NOT_FOUND` before an upload, `422 NO_PHONE` when the booking has no mobile number.
+
+**GET `/reports/:tokenId/download?exp=<unix seconds>&sig=<HMAC>`** — **public, no sign-in** (the link in the WhatsApp message): a valid, unexpired signature (`REPORT_LINK_DAYS` = 7, HMAC-SHA256 of `report:<tokenId>:<exp>` with `JWT_SECRET`) streams the file (local driver) or redirects to a presigned S3 URL. Wrong or tampered → `404 NOT_FOUND`; past `exp` → `410 LINK_EXPIRED` "This report link has expired. Ask the lab to send it again."
+
+## 17. The referring doctor (lab referrals)
+
+A customer booking at a lab can say which doctor sent them. A doctor on My Turn (named by **My Turn Doctor ID**, the clinic's `doctorCode` `MTD…`) is asked to confirm; the lab sees the referral and its status on the booking.
+
+**Booking** (`POST /businesses/:id/tokens`, labs or any business): optional `"referral": {"doctorName":"Dr Mehta","doctorCode":"MTD100001"}` — a name (≤100), a code (`MTD` or `BUS` + 6–9 digits, case-insensitive) or both; an empty object is `422 VALIDATION_ERROR`. A code must be an approved clinic (`type: doctor`) on My Turn, else `422 INVALID_DOCTOR_CODE` "No doctor on My Turn has this ID. Check it, or enter the name instead." The token stores `referral`:
+
+```json
+{"doctorName":"Dr Mehta","doctorCode":"MTD100001","doctorBusiness":"<clinic id>","clinicName":"Mehta Clinic","status":"pending","respondedAt":null}
+```
+
+- `status`: `named` (a name only: just recorded, nothing to confirm) or `pending` (a doctor on My Turn: the clinic's owner gets a `referral` notification "Referral request"), then `accepted` | `rejected`. `doctorName` defaults to the clinic's owner name when only a code was sent.
+- **POST `/tokens/:tokenId/referral/accept`** · **`…/reject`** (the named clinic: owner or staff with `queue.manage`; `404 NOT_FOUND` without a doctor on My Turn, `403 FORBIDDEN` for the lab or anyone else) → the business view of the token with the new status, `respondedAt`, `respondedBy`. The lab's owner ("Referral accepted" / "Referral rejected") and the customer ("Referral confirmed" / "Referral not confirmed") are told (`referral` notifications, `resourceId` = the token).
+- **GET `/businesses/:businessId/referrals[?status=pending,accepted,rejected&page&limit]`** (the clinic's `queue.manage` or `appointments.read`) → `{items, total, page, limit}`: the bookings elsewhere that name this clinic, newest first, as business views (with `businessDetails` = the lab, `services`, `customerName`, `referral`).
+- Business and customer token views carry `referral` (`null` without one); clients show "Referred by Dr Mehta · awaiting confirmation / confirmed / not confirmed".
+
+**Error codes added in sections 15–17:** `422 FOLLOW_UP_ONLY`, `422 INVALID_DAY` (follow-up), `422 INVALID_DOCTOR_CODE`, `422 INVALID_UPLOAD_KEY`, `422 UPLOAD_NOT_FOUND`, `422 UPLOAD_MISMATCH`, `422 NO_PHONE`, `410 LINK_EXPIRED`, `503 UPLOADS_UNAVAILABLE`. Notification types added: `follow_up`, `report`, `referral`.
+
+## 18. Lab referrals (the doctor sends the patient to a lab)
+
+Spec `docs/superpowers/specs/2026-11-03-follow-ups-reports-referrals-design.md` (lab referrals). The doctor refers a patient to a lab on My Turn from the visit; the patient is told and sees that lab **first**, marked "Recommended by Dr …", when browsing or booking; booking there is booked as referred at once and tells the doctor and the lab. Section 17's `referral` (the patient naming a doctor) stays for patients who were not referred in the app.
+
+**POST `/tokens/:tokenId/refer-lab`** (the clinic: owner or staff with `queue.manage`; the visit must be `arrived`, `called` or `completed`, else `409 INVALID_STATE`; the customer needs an account, else `422 NO_ACCOUNT`) — `{"labId":"<business id>","tests":["CBC","Thyroid Profile"],"note":"Fasting sample"}` (`tests` ≤10 names of ≤100 chars, `note` ≤300, both optional). `labId` must be an approved `lab` business (`422 INVALID_LAB` "Choose a lab on My Turn."); clients list them with `GET /businesses?type=lab&q=&latitude&longitude`. An earlier open referral from the same visit is cancelled. **201** with the referral and the lab's public record; the patient gets a `lab_referral` notification "Lab referral" whose `resourceId` is the **lab's** id (tapping it opens the lab):
+
+```json
+{"_id":"…","clinic":"…","clinicName":"Sharma Heart Clinic","doctorName":"Dr Sharma","doctorCode":"MTD100001","user":"…","customerName":"Ramesh","fromToken":"…","lab":"…","labName":"Zeta Diagnostics","tests":["CBC","Thyroid Profile"],"note":"Fasting sample","status":"sent","expiresAt":"2026-11-04T03:30:00.000Z","createdAt":"…","labDetails":{…}}
+```
+
+`status`: `sent` → `booked` (the patient booked there) | `cancelled` (patient or clinic) | `expired` (not booked within `LAB_REFERRAL_DAYS` = 30; closed by the follow-up sweeper's tick). `doctorName` is the professional the visit was with, else the clinic's owner name.
+
+**GET `/users/me/lab-referrals`** → the patient's open (`sent`) referrals, newest first, each with `labDetails` (My bookings: "Dr Sharma referred you to Zeta Diagnostics · CBC, Thyroid Profile", Book now, Dismiss).
+
+**DELETE `/lab-referrals/:labReferralId`** (the patient it is for, or the clinic's `queue.manage`; `404 NOT_FOUND`) → the referral, `cancelled` when it was open.
+
+**GET `/businesses/:businessId/lab-referrals[?status=sent,booked,cancelled,expired&page&limit]`** (the clinic's `queue.manage` or `appointments.read`) → `{items, total, page, limit}`: what this clinic sent, newest first, with `bookedToken` / `bookedAt` once booked.
+
+**Recommended first.** For the signed-in customer, `GET /businesses` (section 2) marks a business they have an open referral to with `referredBy` `{referralId, doctorName, clinicName, doctorBusiness, tests, note, createdAt}` (absent otherwise) and lists those first, newest referral first; on the **first page of an unfiltered or `type=lab` list without `q`** a recommended lab missing from the page is added at the top even when it is not nearby. `GET /businesses/:id` carries the same `referredBy`. The clinic's token views carry `labReferral` `{_id, lab, labName, tests, note, status, bookedAt}` for the visit the referral was sent from ("Referred to Zeta Diagnostics · Booked").
+
+**Booking at the recommended lab** (`POST /businesses/:labId/tokens`): the open referral wins over anything typed in `referral`; the token's `referral` is `{doctorName, doctorCode, doctorBusiness, clinicName, status: "accepted", respondedAt, labReferral}` (no request to confirm), the referral becomes `booked`, and two `lab_referral` notifications go out: "Referral booked" to the clinic's owner and "Referred booking" to the lab's owner (`resourceId` = the token). The lab's booking list shows "Referred by Dr Sharma · confirmed". Cancelling or rejecting that booking reopens the referral (`sent`).
+
+**Error codes added:** `422 INVALID_LAB`, `422 NO_ACCOUNT`. Notification type added: `lab_referral`.
+
+## 19. Admin accounts: one device at a time
+
+An account with the `admin` role is signed in on **one device**: every sign-in (`POST /auth/login`, `POST /auth/otp/verify`, a password reset) first ends the account's other sessions (`auth.service signIn` → `endSessions`: the access-token `sessionVersion` is bumped, refresh sessions and push devices are deleted). The earlier device's next request fails with **`401 SESSION_REPLACED`** "This session has ended because the account was signed in on another device. Please sign in again.", and its refresh token with `401 INVALID_REFRESH_TOKEN`. Clients sign that device out and show why (web: an alert on the sign-in screens; Android: a banner above the sign-in flow). Customer and business accounts are unchanged: they stay signed in on every device, and an ended session there still answers `401 INVALID_TOKEN` (sign-out, password reset, role change).

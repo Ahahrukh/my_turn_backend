@@ -29,17 +29,20 @@ export const holdOf = (token) =>
   (token.slotStart && token.slotEnd
     ? Math.max(SLOT_MINUTES, Math.round((new Date(token.slotEnd) - new Date(token.slotStart)) / 60000))
     : SLOT_MINUTES);
-// Public token codes: "TKN" + 3 digits + "MT" (TKN910MT), random and unique per business per service day.
-export const TOKEN_CODE_PATTERN = /^TKN\d{3}MT$/;
-const TOKEN_CODE_COUNT = 1000;
-export const tokenCodeOf = (n) => `TKN${String(n).padStart(3, '0')}MT`;
-/** A random code not in `used`, or null when all 1000 are taken. */
-export function pickTokenCode(used, random = Math.random) {
-  const taken = new Set(used);
-  const free = [];
-  for (let n = 0; n < TOKEN_CODE_COUNT; n++) if (!taken.has(tokenCodeOf(n))) free.push(tokenCodeOf(n));
-  return free.length ? free[Math.floor(random() * free.length)] : null;
-}
+// Public token codes: "TKN" + the day's serial number (4 digits, 0001 first) + "-" + the business name's first two
+// letters (TKN0001-RC at Rawat Care Clinic), unique per business per service day. Older tokens keep TKN910MT codes.
+export const TOKEN_CODE_PATTERN = /^(TKN\d{3}MT|TKN\d{4,}-[A-Z]{2})$/;
+/** The two letters that tag a business's codes: the first two letters of its name ("MT" when it has fewer). */
+export const businessInitials = (name) => {
+  const letters = String(name ?? '')
+    .toUpperCase()
+    .replace(/[^A-Z]/g, '');
+  return letters.length >= 2 ? letters.slice(0, 2) : (letters + 'MT').slice(0, 2);
+};
+/** The code of the day's n-th token at a business: TKN0001-RC. */
+export const tokenCodeOf = (n, initials = 'MT') => `TKN${String(n).padStart(4, '0')}-${initials}`;
+/** The code for `tokenNumber` at `business` (its name gives the letters). */
+export const tokenCodeFor = (business, tokenNumber) => tokenCodeOf(tokenNumber, businessInitials(business.name));
 /** What notifications and messages call a token: its code, or "A12" for older tokens without one. */
 export const displayCode = (token) => token.tokenCode ?? tokenLabel(token.tokenNumber);
 /** The buffer before a token's slot: QUEUE_BUFFER_MINUTES for queue tokens, APPOINTMENT_BUFFER_MINUTES otherwise. */

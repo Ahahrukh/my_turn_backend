@@ -25,6 +25,7 @@ import {
 } from './queue.shared.js';
 import { queueStats, view } from './queue.views.js';
 import { release as releaseFollowUp } from './follow-ups.service.js';
+import { release as releaseLabReferral } from './lab-referrals.service.js';
 
 // POST /tokens/:id/<action>: allowed `from` statuses, the new status, its timestamp and the customer's notification.
 const ACTIONS = {
@@ -85,7 +86,10 @@ export async function act(user, tokenId, action) {
     });
     await token.save({ session });
     if (action === 'skip' || action === 'no-show') await endOpenOffer(token._id, 'cancelled', session);
-    if (action === 'reject') await releaseFollowUp(token, session);
+    if (action === 'reject') {
+      await releaseFollowUp(token, session);
+      await releaseLabReferral(token, session);
+    }
     if (rule.notice)
       await notify([{ user: token.user, resourceId: token._id, ...rule.notice(token, business) }], session);
     return token;

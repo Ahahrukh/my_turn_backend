@@ -146,7 +146,7 @@ test('parallel bookings get unique sequential token numbers', async () => {
   assert.equal(tokens[0].tokenLabel, `A${tokens[0].tokenNumber}`);
   assert.equal(tokens[0].status, 'waiting');
   // Every token gets a TKN###MT code, unique for the business and day.
-  assert.ok(Object.values(tokens).every((t) => /^TKN\d{3}MT$/.test(t.tokenCode)));
+  assert.ok(Object.values(tokens).every((t) => /^TKN\d{4}-[A-Z]{2}$/.test(t.tokenCode)));
   assert.equal(new Set(Object.values(tokens).map((t) => t.tokenCode)).size, 5);
   assert.equal(
     tokens[0].recommendation,
@@ -282,7 +282,7 @@ test('pausing blocks Join Queue and Call Next; walk-ins and broadcasts still wor
   assert.equal(walkIn.isWalkIn, true);
   assert.equal(walkIn.user, undefined);
   assert.equal(walkIn.customer, null);
-  assert.match(walkIn.tokenCode, /^TKN\d{3}MT$/);
+  assert.match(walkIn.tokenCode, /^TKN\d{4}-[A-Z]{2}$/);
   assert.equal(walkIn.travelMinutes, null);
   // Staff find a token by its code (any day unless one is given).
   const found = ok(await get(`/businesses/${business._id}/tokens?code=${walkIn.tokenCode.toLowerCase()}`, staff));
@@ -414,7 +414,7 @@ test("demo seed fills hours and today's queues and is idempotent", { timeout: 12
   assert.equal(demo.isAvailable, true);
   assert.equal(await ctx.models.Provider.countDocuments({ owner: { $exists: true }, slotMinutes: { $ne: 10 } }), 0);
   const demoTokens = await ctx.models.Token.find({ business: demo._id }).lean();
-  assert.ok(demoTokens.length && demoTokens.every((t) => /^TKN\d{3}MT$/.test(t.tokenCode) && t.recommendation));
+  assert.ok(demoTokens.length && demoTokens.every((t) => /^TKN\d{4}-[A-Z]{2}$/.test(t.tokenCode) && t.recommendation));
   assert.equal(new Set(demoTokens.map((t) => t.tokenCode)).size, demoTokens.length);
   // Clock is 09:00: offline bookings fill 10:00–11:10 and 17:00–17:30, all still waiting.
   const stats = ok(await get(`/businesses/${demo._id}/queue`, stranger));

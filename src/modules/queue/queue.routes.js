@@ -37,7 +37,7 @@ const nearQuery = (schema) =>
     })
     .transform(({ lat, lng, ...v }) => ({ ...v, latitude: v.latitude ?? lat, longitude: v.longitude ?? lng }))
     .refine((v) => (v.latitude === undefined) === (v.longitude === undefined), bothOrNeither);
-const tokenCode = z.string().trim().toUpperCase().regex(TOKEN_CODE_PATTERN, 'Use a token code like TKN910MT');
+const tokenCode = z.string().trim().toUpperCase().regex(TOKEN_CODE_PATTERN, 'Use a token code like TKN0001-RC');
 // The doctor / barber a booking is for (Provider.professionals._id), or "any" (= left out) for the soonest one.
 export const professionalRef = z.union([id, z.literal('any')]);
 // The services a booking is for (ids of Provider.services, unique): the token holds their summed duration.
@@ -187,6 +187,29 @@ businessQueueRoutes.get(
   ),
   controller.referrals,
 );
+// The lab referrals this clinic sent (lab-referrals.service), newest first.
+businessQueueRoutes.get(
+  '/:businessId/lab-referrals',
+  params('businessId'),
+  validate(
+    pagination
+      .extend({
+        status: z
+          .string()
+          .transform((v) =>
+            v
+              .split(',')
+              .map((s) => s.trim())
+              .filter(Boolean),
+          )
+          .pipe(z.array(z.enum(['sent', 'booked', 'cancelled', 'expired'])))
+          .optional(),
+      })
+      .strict(),
+    'query',
+  ),
+  controller.clinicLabReferrals,
+);
 businessQueueRoutes.get(
   '/:businessId/follow-ups',
   params('businessId'),
@@ -271,6 +294,22 @@ tokenRoutes.post(
   ),
   controller.setFollowUp,
 );
+// "Refer to a lab" (the clinic: owner or staff with queue.manage) on a visit: the lab on My Turn, the tests wanted
+// (names) and a note; the patient is told and sees that lab first when booking.
+tokenRoutes.post(
+  '/:tokenId/refer-lab',
+  params('tokenId'),
+  validate(
+    z
+      .object({
+        labId: id,
+        tests: z.array(text(100)).max(10).optional(),
+        note: text(300).optional(),
+      })
+      .strict(),
+  ),
+  controller.referToLab,
+);
 // Lab reports (owner or staff with queue.manage; the customer may read): attach an uploaded file, open it, send it
 // on WhatsApp. The upload itself is `POST /uploads/presign {purpose:'report', tokenId, …}` then a PUT to storage.
 tokenRoutes.post(
@@ -292,6 +331,10 @@ reportRoutes.get(
   validate(z.object({ exp: z.string(), sig: z.string() }).strict(), 'query'),
   controller.reportDownload,
 );
+// Lab referral routes, mounted under /lab-referrals: the patient or the clinic cancels an open one.
+export const labReferralRoutes = Router();
+labReferralRoutes.use(authenticate);
+labReferralRoutes.delete('/:labReferralId', params('labReferralId'), controller.cancelLabReferral);
 // Follow-up routes, mounted under /follow-ups.
 export const followUpRoutes = Router();
 followUpRoutes.use(authenticate);

@@ -23,6 +23,7 @@ import {
 import { view, views } from './queue.views.js';
 import { candidateLeft } from './turn-offers.service.js';
 import { release as releaseFollowUp } from './follow-ups.service.js';
+import { release as releaseLabReferral } from './lab-referrals.service.js';
 
 // ---------- Travel refresh ----------
 /** Recompute travel for a token at most this often (Google answers are also cached per place, travel.service). */
@@ -164,6 +165,7 @@ export async function cancel(user, tokenId, { reason } = {}) {
     await endOpenOffer(token._id, 'cancelled', session);
     await candidateLeft(business, token, session);
     await releaseFollowUp(token, session); // a cancelled follow-up visit frees the follow-up again
+    await releaseLabReferral(token, session); // a cancelled referred booking opens the lab referral again
     await notify(
       [
         {

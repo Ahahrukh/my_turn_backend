@@ -133,6 +133,7 @@ test('the lab uploads the report, the customer is told and can open it; the What
   // the customer opens it (local driver: an authenticated API path), a stranger cannot
   const link = ok(await get(`/tokens/${token._id}/report`, patient));
   assert.match(link.url, /\/uploads\/local\//);
+  assert.match(link.download, /\/reports\/[a-f\d]{24}\/download\?exp=\d+&sig=/); // the app opens this one
   const opened = await request(ctx.app).get(new URL(link.url).pathname).set(auth(patient));
   assert.equal(opened.status, 200);
   assert.equal(opened.headers['content-type'], 'application/pdf');

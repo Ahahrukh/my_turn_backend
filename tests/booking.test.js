@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { start, stop, api, auth, otpLogin, pinClock } from './helpers.js';
-import { pickTokenCode, tokenCodeOf, TOKEN_CODE_PATTERN } from '../src/modules/queue/queue.logic.js';
+import { businessInitials, tokenCodeOf, tokenCodeFor, TOKEN_CODE_PATTERN } from '../src/modules/queue/queue.logic.js';
 // travel.service reads src/config/env.js, so it is imported only after start() has set the test environment.
 let createTravel, estimateMinutes, estimateTravel, haversineMeters;
 
@@ -78,16 +78,17 @@ after(async () => {
   await stop(ctx?.repl);
 });
 
-test('token codes: TKN + 3 digits + MT, random among the unused ones', () => {
-  assert.equal(tokenCodeOf(7), 'TKN007MT');
-  assert.match(tokenCodeOf(910), TOKEN_CODE_PATTERN);
-  const used = Array.from({ length: 999 }, (_, n) => tokenCodeOf(n));
-  assert.equal(pickTokenCode(used), 'TKN999MT');
-  assert.equal(pickTokenCode([...used, 'TKN999MT']), null);
-  assert.equal(
-    pickTokenCode([], () => 0.5),
-    'TKN500MT',
-  );
+test('token codes: TKN + the day serial (4 digits) + the business name initials, in booking order', () => {
+  assert.equal(tokenCodeOf(7, 'RC'), 'TKN0007-RC');
+  assert.equal(tokenCodeOf(12345, 'RC'), 'TKN12345-RC');
+  assert.equal(businessInitials('Rawat Care Clinic'), 'RA');
+  assert.equal(businessInitials('zeta diagnostics'), 'ZE');
+  assert.equal(businessInitials('9 Labs'), 'LA');
+  assert.equal(businessInitials('X'), 'XM');
+  assert.equal(tokenCodeFor({ name: 'City Diagnostics' }, 1), 'TKN0001-CI');
+  assert.match(tokenCodeOf(1, 'CI'), TOKEN_CODE_PATTERN);
+  assert.match('TKN910MT', TOKEN_CODE_PATTERN); // older codes still search
+  assert.doesNotMatch('TKN12MT', TOKEN_CODE_PATTERN);
 });
 
 test('travel estimate: straight line × 1.3, the first 10 km at 20 km/h and the rest at 60 km/h; Google is used with a key, cached per place, and falls back', async () => {
@@ -203,32 +204,26 @@ test('GET /tokens/:id and /tokens/mine refresh travel with lat/lng, at most once
   assert.equal(google.calls.length, calls + 1);
 });
 
-test('walk-ins get a code too; codes are unique per business per day and run out clearly', async () => {
+test('walk-ins get a code too; codes follow the day serial, so they are unique per business per day', async () => {
   const walkIn = ok(await post(`/businesses/${salon._id}/walk-ins`, owner, { customerName: 'Offline Guest' }), 201);
   assert.match(walkIn.tokenCode, TOKEN_CODE_PATTERN);
+  assert.equal(walkIn.tokenCode, tokenCodeFor(salon, walkIn.tokenNumber));
   assert.equal(walkIn.recommendation, "Please reach 10 minutes before your slot so you don't lose your turn.");
-  const today = await ctx.models.Token.find({ business: salon._id, serviceDay: '2026-10-05' }).lean();
+  const today = await ctx.models.Token.find({ business: salon._id, serviceDay: '2026-10-05' })
+    .sort({ tokenNumber: 1 })
+    .lean();
   assert.equal(new Set(today.map((t) => t.tokenCode)).size, today.length);
-  // Tomorrow already has all 1000 codes (cancelled tokens keep theirs): the next booking for that day is refused.
-  const day = '2026-10-06';
-  await ctx.models.Token.insertMany(
-    Array.from({ length: 1000 }, (_, n) => ({
-      business: salon._id,
-      serviceDay: day,
-      tokenNumber: 10000 + n,
-      tokenCode: tokenCodeOf(n),
-      status: 'cancelled',
-      active: false,
-    })),
+  // in booking order: the first token of the day is TKN0001-<initials>, the n-th is TKN000n
+  assert.deepEqual(
+    today.map((t) => t.tokenCode),
+    today.map((t) => tokenCodeFor(salon, t.tokenNumber)),
   );
-  fails(await book(customers[3], { type: 'appointment', day }), 409, 'TOKEN_CODES_EXHAUSTED');
-  // Rescheduling keeps the code unless the new day already uses it.
+  assert.equal(today[0].tokenCode, tokenCodeFor(salon, 1));
+  // Rescheduling to another day gives that day's next serial, and the code follows it.
   const appointment = ok(await book(customers[4], { type: 'appointment', day: '2026-10-07' }), 201);
+  assert.equal(appointment.tokenCode, tokenCodeFor(salon, 1)); // first booking of that day
   ok(await post(`/tokens/${appointment._id}/confirm`, owner));
-  const usedToday = (await ctx.models.Token.find({ business: salon._id, serviceDay: '2026-10-05' }).lean()).map(
-    (t) => t.tokenCode,
-  );
   const moved = ok(await post(`/tokens/${appointment._id}/reschedule`, owner, { day: '2026-10-05', slot: '15:00' }));
-  if (usedToday.includes(appointment.tokenCode)) assert.ok(!usedToday.includes(moved.tokenCode));
-  else assert.equal(moved.tokenCode, appointment.tokenCode);
+  assert.equal(moved.tokenCode, tokenCodeFor(salon, moved.tokenNumber));
+  assert.equal(moved.tokenNumber, today.length + 1);
 });

@@ -21,7 +21,7 @@ import {
   holdMinutesOf,
   holdOf,
   linesOf,
-  pickTokenCode,
+  tokenCodeFor,
   positionOf,
   queueOrder,
   queueReach,
@@ -138,22 +138,8 @@ export async function approvedBusiness(businessId, session) {
   return business;
 }
 /** A random token code still free on `day` (409 TOKEN_CODES_EXHAUSTED when all 1000 are used). `keep` is kept when free. */
-export async function freeTokenCode(businessId, day, session, keep) {
-  const used = await Token.distinct('tokenCode', {
-    business: businessId,
-    serviceDay: day,
-    tokenCode: { $type: 'string' },
-  }).session(session || null);
-  if (keep && !used.includes(keep)) return keep;
-  const code = pickTokenCode(used);
-  ensure(
-    code,
-    409,
-    'TOKEN_CODES_EXHAUSTED',
-    'This business has no token codes left for this day. Please pick another day.',
-  );
-  return code;
-}
+/** The code of the day's `tokenNumber`-th token: the number is unique per business per day, so the code is too. */
+export const freeTokenCode = (business, tokenNumber) => tokenCodeFor(business, tokenNumber);
 export const hasActiveToken = (businessId, userId, day, session, exceptId) =>
   Token.exists({
     business: businessId,
@@ -451,9 +437,8 @@ export async function moveToken(tokenId, input, { check, update, refuseSameSlot 
         throw alreadyActive();
       const moved = input.day !== token.serviceDay;
       const tokenNumber = moved ? await nextSequence(counterKey, { session }) : token.tokenNumber;
-      const tokenCode = moved
-        ? await freeTokenCode(business._id, input.day, session, token.tokenCode)
-        : token.tokenCode;
+      // a new day gives a new number, and the code follows the number
+      const tokenCode = moved ? freeTokenCode(business, tokenNumber) : token.tokenCode;
       Object.assign(token, {
         serviceDay: input.day,
         slot: slot.start,

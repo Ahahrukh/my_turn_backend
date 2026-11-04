@@ -61,6 +61,8 @@ userRoutes.get(
   validate(z.object({ business: id.optional() }).strict(), 'query'),
   queueController.myFollowUps,
 );
+// The patient's open lab referrals ("Dr Mehta referred you to City Diagnostics"), newest first.
+userRoutes.get('/me/lab-referrals', queueController.myLabReferrals);
 // Favourite doctors / barbers (spec 2026-11-02): starred and shown first when booking at that business.
 userRoutes.put(
   '/me/favourites/professionals',

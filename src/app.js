@@ -23,7 +23,7 @@ import { adminRoutes } from './modules/admin/admin.routes.js';
 import { notificationRoutes } from './modules/notifications/notifications.routes.js';
 import { createSmsGateway } from './modules/auth/sms.gateway.js';
 import { businessRoutes } from './modules/businesses/businesses.routes.js';
-import { tokenRoutes, followUpRoutes, reportRoutes } from './modules/queue/queue.routes.js';
+import { tokenRoutes, followUpRoutes, reportRoutes, labReferralRoutes } from './modules/queue/queue.routes.js';
 import { uploadRoutes } from './modules/uploads/uploads.routes.js';
 import { createStorage } from './modules/uploads/storage.js';
 import { createTravel } from './modules/travel/travel.service.js';
@@ -80,6 +80,7 @@ export function createApp({
   app.use('/api/v1/businesses', businessRoutes);
   app.use('/api/v1/tokens', tokenRoutes);
   app.use('/api/v1/follow-ups', followUpRoutes);
+  app.use('/api/v1/lab-referrals', labReferralRoutes);
   app.use('/api/v1/reports', reportRoutes); // the WhatsApp download link: signed, no sign-in
   app.use('/api/v1/appointments', appointmentRoutes);
   app.use('/api/v1/billing', billingRoutes);

@@ -85,18 +85,20 @@ test('an appointment moved to tomorrow goes back to pending with a new number; t
   assert.equal(confirmed.status, 'confirmed');
   assert.ok(confirmed.confirmedAt);
   const moved = ok(await change(c, tokens.c, { day: TOMORROW, slotStart: '12:00' }));
+  // a new day gives a new serial, and the code follows it (TKN0001-SL: the first token of tomorrow)
   assert.deepEqual(
     [moved.status, moved.serviceDay, moved.slot, moved.tokenNumber, moved.tokenCode],
-    ['pending', TOMORROW, '12:00', 1, tokens.c.tokenCode],
+    ['pending', TOMORROW, '12:00', 1, 'TKN0001-SL'],
   );
   assert.notEqual(tokens.c.tokenNumber, 1);
+  assert.notEqual(moved.tokenCode, tokens.c.tokenCode);
   assert.equal(moved.confirmedAt, undefined);
   assert.equal(moved.live, null);
   const notice = await lastNotice(owner, 'Appointment moved');
   assert.equal(notice.type, 'booking');
   assert.equal(
     notice.message,
-    `Patient C moved token ${tokens.c.tokenCode} to ${TOMORROW} at 12:00. Please confirm the new time.`,
+    `Patient C moved token ${moved.tokenCode} to ${TOMORROW} at 12:00. Please confirm the new time.`,
   );
   // The customer is not notified of their own change.
   assert.equal(await lastNotice(c, 'Appointment moved'), null);

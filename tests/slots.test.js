@@ -326,7 +326,7 @@ test('the line, people ahead and the wait follow slot times', async () => {
   const next = ok(await post(`/businesses/${business._id}/queue/next`, owner));
   assert.equal(next.called.slot, '10:00');
   assert.equal(next.queue.nowServing.slotStart, '2026-10-05T04:30:00.000Z');
-  assert.match(next.queue.nowServing.tokenCode, /^TKN\d{3}MT$/);
+  assert.match(next.queue.nowServing.tokenCode, /^TKN\d{4}-[A-Z]{2}$/);
   live = ok(await get(`/tokens/${mine._id}`, users[1])).live;
   assert.equal(live.peopleAhead, 8); // seven in the line before it, plus the one being served
 });

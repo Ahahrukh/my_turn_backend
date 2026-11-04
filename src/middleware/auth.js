@@ -19,7 +19,19 @@ export async function authenticate(req, _res, next) {
     'Invalid subject',
   );
   const user = await User.findById(payload.sub);
-  ensure(user?.active && payload.version === user.sessionVersion, 401, 'INVALID_TOKEN', 'Session is no longer active');
+  ensure(user?.active, 401, 'INVALID_TOKEN', 'Session is no longer active');
+  if (payload.version !== user.sessionVersion) {
+    // Admin accounts keep one device: their old sessions end when they sign in elsewhere (auth.service signIn), and
+    // the client shows why. Other accounts lose sessions only on sign-out, password reset or a role change.
+    const replaced = Array.isArray(user.roles) && user.roles.includes('admin');
+    throw new ApiError(
+      401,
+      replaced ? 'SESSION_REPLACED' : 'INVALID_TOKEN',
+      replaced
+        ? 'This session has ended because the account was signed in on another device. Please sign in again.'
+        : 'Session is no longer active',
+    );
+  }
   req.user = user;
   const roles = await Role.find({ key: { $in: user.roles } }).lean();
   req.permissions = grantedPermissions(roles); // customer/business roles never grant admin permissions

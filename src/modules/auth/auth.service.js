@@ -39,6 +39,12 @@ export async function createSession(user, session) {
     expiresIn: env.JWT_ACCESS_MINUTES * 60,
   };
 }
+/** Admin accounts are signed in on one device at a time: a new sign-in ends every other session first. */
+export const isAdmin = (user) => Array.isArray(user?.roles) && user.roles.includes('admin');
+/** Sign-in for login, OTP verify and reset: admins lose their other sessions (SESSION_REPLACED there) first. */
+export async function signIn(user, session) {
+  return createSession(isAdmin(user) ? await endSessions(user._id, session) : user, session);
+}
 export async function register(input) {
   const passwordHash = await hashPassword(input.password);
   const fields = await newUserFields();
@@ -88,7 +94,7 @@ export async function login({ email, mobile, password }) {
     'INVALID_CREDENTIALS',
     mobile ? 'Mobile number or password is incorrect.' : 'Email or password is incorrect',
   );
-  return createSession(user);
+  return signIn(user);
 }
 export async function refresh({ refreshToken }) {
   return transaction(async (session) => {

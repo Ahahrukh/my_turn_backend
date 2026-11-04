@@ -18,7 +18,7 @@ import { pathToFileURL } from 'node:url';
 import { connectDatabase } from '../src/config/database.js';
 import { User, Provider, ProviderType, Slot, Plan, PaymentOrder, Subscription, Token } from '../src/models/index.js';
 import { nextSequence, nextPublicId, prepareTokenCounter } from '../src/common/counters.js';
-import { pickTokenCode, todayOf } from '../src/modules/queue/queue.logic.js';
+import { tokenCodeFor, todayOf } from '../src/modules/queue/queue.logic.js';
 import { sessionsFor } from '../src/modules/businesses/hours.js';
 import { slotMinutesOf } from '../src/modules/businesses/slots.js';
 import { now as clockNow, toTime, zonedDate } from '../src/common/time.js';
@@ -439,7 +439,7 @@ async function seedTodayQueue(businessId, index) {
         slotEnd = new Date(slotStart.getTime() + step * 60000);
       const status = slotEnd.getTime() <= now ? 'completed' : slotStart.getTime() <= now ? 'called' : 'waiting';
       const tokenNumber = await nextSequence(counterKey);
-      const tokenCode = pickTokenCode(codes);
+      const tokenCode = tokenCodeFor(business, tokenNumber);
       codes.push(tokenCode);
       const token = await Token.create({
         business: businessId,

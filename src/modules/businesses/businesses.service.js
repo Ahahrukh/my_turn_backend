@@ -15,7 +15,7 @@ import { nextPublicId } from '../../common/counters.js';
 import { notifyReviewers } from '../notifications/notifications.service.js';
 import { escapeRegex } from '../../common/regex.js';
 import { searchPublic, detail as publicDetail, withLiveState } from '../providers/providers.service.js';
-import { queueStats } from '../queue/queue.service.js';
+import { queueStats, withRecommendations } from '../queue/queue.service.js';
 import { availabilityNow, bookableDays, isOpenDayFor } from './hours.js';
 import { offeredSlots } from './slots.js';
 import { dayTimelines, professionalFor, publicProfessional, timelineOf } from './professionals.js';
@@ -337,10 +337,14 @@ export async function search({ type, q, longitude, latitude, radiusKm, openNow, 
     ];
   }
   const near = { longitude, latitude };
-  return searchPublic({ filter, near, origin: originOf(user, near), radiusKm, page, limit, openNow });
+  const result = await searchPublic({ filter, near, origin: originOf(user, near), radiusKm, page, limit, openNow });
+  // A lab the customer's doctor referred them to comes first, marked `referredBy` (lab-referrals.service); on the
+  // first page of an unfiltered or lab list it is added even when it is not nearby.
+  const inject = page === 1 && !q && (!type || type === 'lab');
+  return { ...result, items: await withRecommendations(user, result.items, { inject }) };
 }
-export async function detail(businessId, near) {
-  const business = await publicDetail(businessId, near);
+export async function detail(businessId, near, user) {
+  const [business] = await withRecommendations(user, [await publicDetail(businessId, near)]);
   // Stats read the stored queue state (the public record already has today's currentToken resolved).
   return { ...business, queue: await queueStats(await Provider.findById(businessId).lean()) };
 }

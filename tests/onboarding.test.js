@@ -357,7 +357,7 @@ test('a rejected business is fixed and resubmitted, then approved: it goes live 
   assert.equal(found.items[0].documents, undefined);
   assert.equal(found.items[0].availableNow, true);
   const token = ok(await post(`/businesses/${lab._id}/tokens`, customer, { idempotencyKey: randomUUID() }), 201);
-  assert.match(token.tokenCode, /^TKN\d{3}MT$/);
+  assert.match(token.tokenCode, /^TKN\d{4}-[A-Z]{2}$/);
   assert.equal(
     token.recommendation,
     "Please reach 10 minutes before your slot. Follow any fasting instructions and carry your doctor's prescription.",

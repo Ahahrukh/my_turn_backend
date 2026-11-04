@@ -110,8 +110,8 @@ test('too early the booking is a normal consultation; the reminder goes out the 
   assert.equal(early.followUp, null);
   // the day before the due day at 09:00: the sweeper reminds the patient once
   await pinClock('2026-10-15T03:30:00Z');
-  assert.deepEqual(await sweep(), { reminded: 1, missed: 0 });
-  assert.deepEqual(await sweep(), { reminded: 0, missed: 0 });
+  assert.deepEqual(await sweep(), { reminded: 1, missed: 0, labReferralsExpired: 0 });
+  assert.deepEqual(await sweep(), { reminded: 0, missed: 0, labReferralsExpired: 0 });
   const [reminder] = await notices(patient, 'Follow-up tomorrow');
   assert.match(reminder.message, /tomorrow, 16 Oct 2026/);
   assert.equal(ok(await get(`/users/me/follow-ups`, patient))[0].status, 'reminded');
@@ -155,7 +155,7 @@ test('a follow-up nobody used is missed after the window; the patient or the cli
   assert.equal(next.dueDay, '2026-10-23');
   // the window closes three days after the due day: 27 Oct it is missed
   await pinClock('2026-10-27T03:30:00Z');
-  assert.deepEqual(await sweep(), { reminded: 1, missed: 1 });
+  assert.deepEqual(await sweep(), { reminded: 1, missed: 1, labReferralsExpired: 0 });
   assert.equal(ok(await get(`/users/me/follow-ups`, patient)).length, 0);
   assert.equal(ok(await get(`/businesses/${clinic._id}/follow-ups?status=missed`, doctor)).length, 1);
   // cancel: the patient on their own, the clinic on any

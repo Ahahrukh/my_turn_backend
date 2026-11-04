@@ -112,7 +112,7 @@ async function canView(user, permissions, token) {
     return permissions?.has?.('providers.review') ?? false;
   }
 }
-/** GET /tokens/:id/report: a short-lived view link `{ url, expiresIn, fileName, contentType, sizeBytes, readyAt }`. */
+/** GET /tokens/:id/report: a view link `{ url, expiresIn, fileName, contentType, sizeBytes, readyAt, download }`. */
 export async function reportLink(user, permissions, tokenId, { storage, baseUrl }) {
   const token = await findToken(tokenId);
   ensure(token.report?.key, 404, 'NOT_FOUND', 'No report has been uploaded yet.');
@@ -122,6 +122,8 @@ export async function reportLink(user, permissions, tokenId, { storage, baseUrl 
   return {
     ...report,
     ...(await storage.presignGet(key, { fileName: report.fileName, contentType: report.contentType, baseUrl })),
+    // the signed public link too (REPORT_LINK_DAYS): the app opens it in the browser, where the session isn't available
+    download: downloadUrl(String(token._id), baseUrl),
   };
 }
 

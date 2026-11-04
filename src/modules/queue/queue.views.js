@@ -23,6 +23,7 @@ import {
 } from './queue.logic.js';
 import { liveTokens } from './queue.shared.js';
 import { followUpsFrom, windowOf } from './follow-ups.service.js';
+import { referralsFrom as labReferralsFrom, labReferralField } from './lab-referrals.service.js';
 
 /**
  * Live queue numbers for one business (cheap enough to poll every 10–15 s). `nextSlot` is the next free grid slot (for
@@ -198,6 +199,10 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
     tokens.map((t) => t._id),
     session,
   );
+  const labReferrals = await labReferralsFrom(
+    tokens.map((t) => t._id),
+    session,
+  );
   return tokens.map((token) => {
     const business = businesses.get(String(token.business)) ?? null;
     const today = business ? todayOf(business) : localNow().day;
@@ -229,6 +234,8 @@ export async function views(tokens, { forBusiness = false, session } = {}) {
           }))(followUps.get(String(token._id)))
         : null,
       isFollowUp: Boolean(token.isFollowUp),
+      // the lab referral the doctor sent from this visit ("Referred to City Diagnostics · Booked"), if any
+      labReferral: labReferralField(labReferrals.get(String(token._id))),
       lateAt: token.lateAt ?? null,
       lateMoves: token.lateMoves ?? 0,
       businessDetails: business,

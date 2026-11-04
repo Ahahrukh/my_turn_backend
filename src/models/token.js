@@ -63,6 +63,8 @@ const referral = new Schema(
     status: { type: String, enum: ['named', 'pending', 'accepted', 'rejected'], default: 'named' },
     respondedAt: Date,
     respondedBy: ref('User'),
+    // set when the booking came from the doctor's own lab referral (lab-referrals.service): accepted at once
+    labReferral: ref('LabReferral'),
   },
   { _id: false },
 );

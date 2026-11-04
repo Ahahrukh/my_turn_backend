@@ -41,7 +41,7 @@ export async function resolveReferral(input) {
 }
 /** After a booking with a referral to a doctor on My Turn: the clinic's owner gets a request to accept it. */
 export async function notifyReferral(token, lab, session) {
-  if (!token.referral?.doctorBusiness) return;
+  if (!token.referral?.doctorBusiness || token.referral.status !== 'pending') return;
   const doctor = await Provider.findById(token.referral.doctorBusiness)
     .select('owner')
     .session(session || null)

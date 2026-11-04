@@ -46,6 +46,13 @@ export const myFollowUps = handle((req) => service.myFollowUps(req.user, req.inp
 export const businessFollowUps = handle((req) =>
   service.businessFollowUps(req.user, req.params.businessId, req.input.query),
 );
+// Lab referrals the doctor sends (lab-referrals.service.js).
+export const referToLab = handle((req) => service.referToLab(req.user, req.params.tokenId, req.input.body), 201);
+export const cancelLabReferral = handle((req) => service.cancelLabReferral(req.user, req.params.labReferralId));
+export const myLabReferrals = handle((req) => service.myLabReferrals(req.user));
+export const clinicLabReferrals = handle((req) =>
+  service.clinicLabReferrals(req.user, req.params.businessId, req.input.query),
+);
 // Lab reports (reports.service.js) and referrals (referrals.service.js).
 export const attachReport = handle(
   async (req) =>

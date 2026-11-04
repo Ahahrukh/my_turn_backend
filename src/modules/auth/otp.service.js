@@ -3,7 +3,7 @@ import { User, OtpChallenge, Notification } from '../../models/index.js';
 import { env } from '../../config/env.js';
 import { transaction } from '../../config/database.js';
 import { ApiError, ensure } from '../../common/errors.js';
-import { createSession, newUserFields, hashPassword, endSessions } from './auth.service.js';
+import { createSession, newUserFields, hashPassword, endSessions, signIn } from './auth.service.js';
 const OTP_MAX_ATTEMPTS = 5;
 // Per number: at most this many codes per rolling window (on top of the resend cooldown).
 const OTP_SENDS_PER_WINDOW = 5;
@@ -173,7 +173,7 @@ export async function verifyOtp({ mobile, code, name, email, age, sex, password,
         const user = Object.keys(set).length
           ? await User.findOneAndUpdate({ _id: existing._id }, { $set: set }, { session, returnDocument: 'after' })
           : existing;
-        return { ...(await createSession(user, session)), isNewUser: false };
+        return { ...(await signIn(user, session)), isNewUser: false };
       }
       const referredBy = referralCode ? await User.findOne({ referralCode, active: true }).session(session) : null;
       // Name, mobile, age and sex are all a booking needs: the account is ready to book (profileCompleted).

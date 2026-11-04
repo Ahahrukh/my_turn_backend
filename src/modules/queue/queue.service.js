@@ -13,6 +13,14 @@
 export { queueStats, liveQueue, view, views } from './queue.views.js';
 export { attachReport, reportLink, whatsappLink, download as reportDownload } from './reports.service.js';
 export { respond as respondReferral, listForDoctor as referralsForDoctor } from './referrals.service.js';
+export {
+  referToLab,
+  cancelLabReferral,
+  mine as myLabReferrals,
+  listForClinic as clinicLabReferrals,
+  withRecommendations,
+  expireLabReferrals,
+} from './lab-referrals.service.js';
 export { book, walkIn, queueEstimate } from './booking.service.js';
 export { mine, detail, cancel, changeSlot, isOwnToken, arrive } from './customer.service.js';
 export { late, acceptOffer, declineOffer, createOfferSweeper, sweepExpiredOffers } from './turn-offers.service.js';

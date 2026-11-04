@@ -48,7 +48,7 @@ const schema = z.object({
       .optional(),
   ),
   // "It's almost your turn" fires once per token when this many people (or fewer) are ahead.
-  TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(3),
+  TURN_ALERT_AHEAD: z.coerce.number().int().min(0).max(50).default(2),
   // Mobile OTP login. `console` logs codes to the server log (never in production); `msg91` sends real SMS.
   SMS_PROVIDER: z.enum(['console', 'response', 'msg91']).default('console'),
   MSG91_AUTH_KEY: z.string().default(''),

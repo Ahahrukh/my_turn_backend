@@ -44,12 +44,13 @@ import {
 import { view } from './queue.views.js';
 import { applyFollowUp, dueFollowUp, markUsed } from './follow-ups.service.js';
 import { notifyReferral, resolveReferral } from './referrals.service.js';
+import { openReferralFor, referralFromLab, markBooked } from './lab-referrals.service.js';
 
 /** Next number in the business's sequence for the day and a free token code, then the token (inside the caller's
  *  transaction; the caller runs prepareTokenCounter before starting it). */
 async function issueToken(business, counterKey, fields, session) {
   const tokenNumber = await nextSequence(counterKey, { session });
-  const tokenCode = await freeTokenCode(business._id, fields.serviceDay, session);
+  const tokenCode = freeTokenCode(business, tokenNumber);
   const [token] = await Token.create(
     [{ ...fields, business: business._id, tokenNumber, tokenCode, active: ACTIVE_STATUSES.includes(fields.status) }],
     { session },
@@ -196,8 +197,10 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
   // the customer picked (follow-ups.service).
   const followUp = await dueFollowUp(user, business, placement.serviceDay);
   const booked = applyFollowUp(business, bookedServices(business, input.services), followUp);
-  // "Referred by": the doctor who sent the customer (labs); a My Turn Doctor ID starts a request to that doctor
-  const referral = await resolveReferral(input.referral);
+  // "Referred by": the doctor's own referral to this lab (lab-referrals.service) is booked as referred at once;
+  // otherwise the doctor the customer named, a My Turn Doctor ID starting a request to that doctor
+  const recommended = await openReferralFor(user, business._id);
+  const referral = recommended ? referralFromLab(recommended) : await resolveReferral(input.referral);
   const requested = requestedStart(business, placement.serviceDay, input.slotStart);
   const counterKey = await prepareTokenCounter(business._id, placement.serviceDay);
   try {
@@ -233,6 +236,7 @@ export async function book(user, businessId, { latitude, longitude, ...input }, 
         if (await hasActiveToken(business._id, user._id, placement.serviceDay, session, created._id))
           throw alreadyActive();
         if (followUp) await markUsed(followUp, created, session);
+        if (recommended) await markBooked(recommended, created, business, session);
         await notifyReferral(created, business, session);
         const label = displayCode(created);
         await notify(
